@@ -19,6 +19,9 @@ log/*.log.?
 log/*.log.??
 virtualenv/*
 .venv-test/
+.pytest_cache/
+.pytest-tmp/
+.pytest-temp-*/
 alembic/versions/*.py
 migrations/versions/*.py
 gunicorn-indi-allsky.sock
@@ -30,3 +33,17 @@ ssl.key
 de421.bsp
 *.h5
 node_modules/
+.coverage
+
+# Debian build artifacts
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/bundle
+debian/*.debhelper
+debian/*.substvars
+debian/indi-allsky/
+debian/wheels/
+debian/changelog
+*.deb
+

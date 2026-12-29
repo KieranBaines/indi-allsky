@@ -1,8 +1,10 @@
 import time
 #import math
+import re
 import io
 import tempfile
 import ctypes
+import importlib.metadata
 from datetime import datetime
 from dateutil import parser
 from pathlib import Path
@@ -146,12 +148,26 @@ class IndiClient(PyIndi.BaseClient):
 
         logger.info('creating an instance of IndiClient')
 
-        pyindi_version = '.'.join((
-            str(getattr(PyIndi, 'INDI_VERSION_MAJOR', -1)),
-            str(getattr(PyIndi, 'INDI_VERSION_MINOR', -1)),
-            str(getattr(PyIndi, 'INDI_VERSION_RELEASE', -1)),
-        ))
-        logger.info('PyIndi version: %s', pyindi_version)
+        try:
+            import pkgconfig
+            libindi_version = pkgconfig.modversion('libindi')
+        except ImportError:
+            # separate exception handling
+            libindi_version = 'Info not available'
+        except pkgconfig.pkgconfig.PackageNotFoundError:
+            libindi_version = 'Info not available'
+
+        logger.info('INDI version: %s', libindi_version)
+
+
+        try:
+            pyindi_client_version = importlib.metadata.version('pyindi-client')
+        except importlib.metadata.PackageNotFoundError:
+            pyindi_client_version = 'Info not available'
+        except Exception:
+            pyindi_client_version = 'Info not available'
+
+        logger.info('PyIndi version: %s', pyindi_client_version)
 
 
     @property
@@ -456,7 +472,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def parkTelescope(self):
-        if not self.telescope_device:
+        if self.telescope_device is None:
             return
 
         logger.info('Parking telescope')
@@ -474,7 +490,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def unparkTelescope(self):
-        if not self.telescope_device:
+        if self.telescope_device is None:
             return
 
         logger.info('Unparking telescope')
@@ -492,7 +508,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def setTelescopeParkPosition(self, ra, dec):
-        if not self.telescope_device:
+        if self.telescope_device is None:
             return
 
         logger.info('Setting telescope park position to RA %0.2f, Dec %0.2f', ra, dec)
@@ -557,6 +573,44 @@ class IndiClient(PyIndi.BaseClient):
         }
 
         self.configureDevice(self.ccd_device, reset_config)
+
+
+    def getCcdFrame(self):
+        """Return the live ROI values and constraints needed for safe restoration."""
+        frame_ctl = self.get_control(self.ccd_device, 'CCD_FRAME', 'number')
+        return {
+            item.getName(): {
+                'current': item.getValue(),
+                'min': item.min,
+                'max': item.max,
+                'step': item.step,
+                'format': item.format,
+            }
+            for item in frame_ctl
+        }
+
+
+    def setCcdFrame(self, x, y, width, height):
+        """Apply an explicit unbinned ROI through the normal INDI config path."""
+        frame_values = [int(value) for value in (x, y, width, height)]
+        if frame_values[2] <= 0 or frame_values[3] <= 0:
+            raise ValueError('CCD frame width and height must be positive')
+
+        logger.warning(
+            'Setting CCD frame to X=%d Y=%d WIDTH=%d HEIGHT=%d',
+            *frame_values,
+        )
+        frame_config = {
+            'PROPERTIES': {
+                'CCD_FRAME': {
+                    'X': frame_values[0],
+                    'Y': frame_values[1],
+                    'WIDTH': frame_values[2],
+                    'HEIGHT': frame_values[3],
+                },
+            },
+        }
+        self.configureDevice(self.ccd_device, frame_config)
 
 
     def setCcdFrameType(self, frame_type):
@@ -838,6 +892,20 @@ class IndiClient(PyIndi.BaseClient):
 
         ### Configure Device Properties
         for k, v in indi_config.get('PROPERTIES', {}).items():
+            if (
+                    k == 'READ_MODE'
+                    and device == self.ccd_device
+                    and device.getDriverExec() == 'indi_qhy_ccd'
+            ):
+                # The QHY driver sets up the camera again even if the read mode
+                # does not change, which can crop the frame after a binned one.
+                current = {
+                    item.getName(): item.getValue()
+                    for item in self.get_control(device, k, 'number')
+                }
+                if all(current.get(name) == float(value) for name, value in v.items()):
+                    continue
+
             logger.info('Setting property (number) %s', k)
             self.set_number(device, k, v)
 
@@ -856,7 +924,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def configureTelescopeDevice(self, *args, **kwargs):
-        if not self.telescope_device:
+        if self.telescope_device is None:
             logger.warning('No telescope to configure')
             return
 
@@ -876,7 +944,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def configureGpsDevice(self, *args, **kwargs):
-        if not self.gps_device:
+        if self.gps_device is None:
             logger.warning('No GPS to configure')
             return
 
@@ -884,7 +952,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def refreshGps(self):
-        if not self.gps_device:
+        if self.gps_device is None:
             return
 
         refresh_config = {
@@ -899,7 +967,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def getGpsPosition(self):
-        if not self.gps_device:
+        if self.gps_device is None:
             return self.position_av[0:3]
 
         try:
@@ -925,7 +993,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def getGpsTime(self):
-        if not self.gps_device:
+        if self.gps_device is None:
             return None, None
 
         try:
@@ -965,7 +1033,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def getTelescopeRaDec(self):
-        if not self.telescope_device:
+        if self.telescope_device is None:
             return self.ra_v.value, self.dec_v.value
 
         try:
@@ -1127,6 +1195,7 @@ class IndiClient(PyIndi.BaseClient):
             'max'     : -1,
             'step'    : 1,
             'format'  : '',
+            'values'  : [],
         }
 
 
@@ -1180,7 +1249,7 @@ class IndiClient(PyIndi.BaseClient):
             'indi_canon_ccd',
             'indi_nikon_ccd',
             'indi_pentax_ccd',
-            'indin_sony_ccd',
+            'indi_sony_ccd',
         ]:
             gain_ctl = self.get_control(self.ccd_device, 'CCD_ISO', 'switch')
 
@@ -1211,6 +1280,7 @@ class IndiClient(PyIndi.BaseClient):
                     'max'     : max(gain_list),
                     'step'    : None,
                     'format'  : '',
+                    'values'  : gain_list,
                 }
             except ValueError:
                 raise Exception('No available ISO/gain settings for camera.  Make sure your camera is set to Manual/Bulb mode.')
@@ -1251,6 +1321,15 @@ class IndiClient(PyIndi.BaseClient):
             'max'     : gain_ctl[index].max,
             'step'    : gain_ctl[index].step,
             'format'  : gain_ctl[index].format,
+            # SDK command precision; INDI's numeric step can be a GUI increment.
+            'quantum' : 1.0 if indi_exec in (
+                'indi_asi_ccd', 'indi_asi_single_ccd',
+                'indi_playerone_ccd', 'indi_playerone_single_ccd',
+                'indi_svbony_ccd', 'indi_svbonycam_ccd', 'indi_sv305_ccd',
+                'indi_toupcam_ccd', 'indi_altair_ccd', 'indi_altaircam_ccd',
+                'indi_nncam_ccd', 'indi_tscam_ccd', 'indi_ogmacam_ccd', 'indi_omegonprocam_ccd',
+            ) else 0.0,
+            'values'  : [],
         }
 
         #logger.info('Gain Info: %s', pformat(gain_info))
@@ -1404,11 +1483,30 @@ class IndiClient(PyIndi.BaseClient):
         # for cameras that do not support gain
         fake_binning_info = {
             'current' : 1,
+            'horizontal' : 1,
+            'vertical' : 1,
             'min'     : 1,
             'max'     : 1,
             'step'    : 1,
             'format'  : '',
         }
+
+
+        if isinstance(self.ccd_device, FakeIndiCcd):
+            # libcamera, mqtt, pycurl and test cameras have no INDI binning
+            # control. They apply the shared bin value to every exposure.
+            binning = int(self.binning)
+            if binning < 1:
+                binning = int(self.ccd_device.min_binning or 1)  # no exposure yet
+            return {
+                'current' : binning,
+                'horizontal' : binning,
+                'vertical' : binning,
+                'min'     : self.ccd_device.min_binning,
+                'max'     : self.ccd_device.max_binning,
+                'step'    : 1,
+                'format'  : '',
+            }
 
 
         if indi_exec in [
@@ -1420,22 +1518,26 @@ class IndiClient(PyIndi.BaseClient):
         ]:
             logger.warning('indi_gphoto_ccd does not support bin settings')
             return fake_binning_info
-        elif indi_exec in ['indi_webcam_ccd']:
-            logger.warning('indi_webcam_ccd does not support bin settings')
+        elif indi_exec in ['indi_webcam_ccd', 'indi_v4l2_ccd']:
+            logger.warning('%s does not support bin settings', indi_exec)
             return fake_binning_info
 
 
         binning_ctl = self.get_control(self.ccd_device, 'CCD_BINNING', 'number')
-        binning_index_dict = self.__map_indexes(binning_ctl, ['HOR_BIN'])  # base binning on horizontal, ignore vertical
-        index = binning_index_dict['HOR_BIN']
+        binning_by_name = {item.getName(): item for item in binning_ctl}
+        horizontal = binning_by_name['HOR_BIN']
+        vertical = binning_by_name.get('VER_BIN', horizontal)
 
 
         binning_info = {
-            'current' : binning_ctl[index].getValue(),
-            'min'     : binning_ctl[index].min,
-            'max'     : binning_ctl[index].max,
-            'step'    : binning_ctl[index].step,
-            'format'  : binning_ctl[index].format,
+            'current' : horizontal.getValue(),
+            'horizontal' : horizontal.getValue(),
+            'vertical' : vertical.getValue(),
+            # one bin value is always applied to both axes
+            'min'     : max(horizontal.min, vertical.min),
+            'max'     : min(horizontal.max, vertical.max),
+            'step'    : horizontal.step,
+            'format'  : horizontal.format,
         }
 
         #logger.info('Binning Info: %s', pformat(binning_info))
@@ -1443,11 +1545,16 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def setCcdBinning(self, bin_value):
-        if type(bin_value) is int:
+        if isinstance(bin_value, int):
             new_bin_value = [bin_value, bin_value]
-        elif type(bin_value) is str:
+        elif isinstance(bin_value, str):
             new_bin_value = [int(bin_value), int(bin_value)]
-        elif not bin_value:
+        elif isinstance(bin_value, (list, tuple)) and len(bin_value) == 2:
+            new_bin_value = [int(bin_value[0]), int(bin_value[1])]
+        else:
+            raise Exception('Invalid binning mode')
+
+        if new_bin_value[0] < 1 or new_bin_value[1] < 1:
             raise Exception('Invalid binning mode')
 
         logger.warning('Setting CCD binning to (%d, %d)', new_bin_value[0], new_bin_value[1])
@@ -1469,8 +1576,8 @@ class IndiClient(PyIndi.BaseClient):
             self.binning = new_bin_value[0]
 
             return
-        elif indi_exec in ['indi_webcam_ccd']:
-            logger.warning('indi_webcam_ccd does not support bin settings')
+        elif indi_exec in ['indi_webcam_ccd', 'indi_v4l2_ccd']:
+            logger.warning('%s does not support bin settings', indi_exec)
 
             # Update shared bin value
             self._expUtils.BINNING_CURRENT = new_bin_value[0]
@@ -1606,12 +1713,53 @@ class IndiClient(PyIndi.BaseClient):
 
                 # Add alpaca camera name to indi camera name
                 camera_name = 'Alpaca Camera {0:s}'.format(device_info_ctl[index].getText())
+                logger.warning('Overriding camera name: %s', camera_name)
             except TimeOutException:
                 logger.warning('Timeout: %s did not report device name', indi_exec)
                 camera_name = self.ccd_device.getDeviceName()
             except KeyError:
                 logger.warning('KeyError: %s did not report device name', indi_exec)
                 camera_name = self.ccd_device.getDeviceName()
+
+
+        elif indi_exec in [
+            'indi_asi_single_ccd',
+        ]:
+            camera_name = self.ccd_device.getDeviceName()
+
+            # Add "CCD " to match the name generated by indi_asi_ccd
+            if re.search(r'^ZWO (?!CCD)', camera_name):
+                camera_name = camera_name[:4] + 'CCD ' + camera_name[4:]
+                logger.warning('Overriding camera name: %s', camera_name)
+
+
+        elif indi_exec in [
+            'indi_playerone_single_ccd',
+        ]:
+            camera_name = self.ccd_device.getDeviceName()
+
+            # Add "CCD " to match the name generated by indi_playerone_ccd
+            if re.search(r'^PlayerOne (?!CCD)', camera_name):
+                camera_name = camera_name[:10] + 'CCD ' + camera_name[10:]
+                logger.warning('Overriding camera name: %s', camera_name)
+
+
+        elif indi_exec in [
+            'indi_toupcam_ccd',
+            'indi_altair_ccd',
+            'indi_altaircam_ccd',
+            'indi_nncam_ccd',
+            'indi_tscam_ccd',
+            'indi_ogmacam_ccd',
+            'indi_omegonprocam_ccd',
+        ]:
+            camera_name = self.ccd_device.getDeviceName()
+
+            # touptek cameras will sometimes initialize with a "(USB2.0)" at the end of the name.  Strip it off
+            usb2_str = '(USB2.0)'
+            if camera_name.endswith(usb2_str):
+                camera_name = camera_name[:-len(usb2_str)]
+                logger.warning('Overriding camera name: %s', camera_name)
 
         else:
             # all other cameras just return device name
@@ -1730,7 +1878,7 @@ class IndiClient(PyIndi.BaseClient):
 
 
     def number_values(self, device, name, ctl=None):
-        return self.__control2dict(device, name, 'text', lambda c: {'value': c.getValue(), 'min': c.min, 'max': c.max, 'step': c.step, 'format': c.format}, ctl)
+        return self.__control2dict(device, name, 'number', lambda c: {'value': c.getValue(), 'min': c.min, 'max': c.max, 'step': c.step, 'format': c.format}, ctl)
 
 
     def light_values(self, device, name, ctl=None):
@@ -1756,6 +1904,13 @@ class IndiClient(PyIndi.BaseClient):
             timeout = self.timeout
 
         while ctl.getState() not in statuses:
+            if self.disconnected:
+                raise CameraException(
+                    'Camera server disconnected while changing property {0}'.format(
+                        ctl.getName(),
+                    )
+                )
+
             #logger.info('%s/%s/%s: %s', ctl.getDeviceName(), ctl.getGroupName(), ctl.getName(), self.__state_to_str_p[ctl.getState()])
             if ctl.getState() == PyIndi.IPS_ALERT and 0.5 > time.time() - started:
                 raise RuntimeError('Error while changing property {0}'.format(ctl.getName()))

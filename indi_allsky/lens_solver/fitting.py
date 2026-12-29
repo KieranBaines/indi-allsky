@@ -7,6 +7,7 @@ from scipy.spatial import cKDTree
 
 from .projection import predictAltAz
 from .projection import projectToPixels
+from .projection import cameraAltAz
 
 
 MIN_MATCHED_STARS = 20
@@ -32,7 +33,7 @@ COARSE_GRID_HALF_SPAN_DEG = 180.0
 COARSE_GRID_STEP_DEG = 7.5
 COARSE_MATCH_RADIUS_FRACTION = 0.02
 MIN_COARSE_MATCH_RADIUS_PX = 8.0
-# never recommend a destructive image flip off a handful of noise matches
+# never recommend changing overlay orientation off a handful of noise matches
 CHIRALITY_MIN_RATIO = 1.5
 
 STAGE1_AZIMUTH_BOUND_DEG = 60.0
@@ -114,11 +115,13 @@ EFFECTIVE_MIN_MATCHED_STARS = int(round(MATCH_CONFIDENCE_MULTIPLIER * MIN_MATCHE
 
 # per-solve invariants, built once by the solver and shared by every
 # fit-pipeline method via FitEngine.ctx
+# Pointing stays fixed throughout the six-parameter fit and its fallback searches.
+# Defaults preserve callers that predate support for tilted cameras.
 SolveContext = collections.namedtuple('SolveContext', [
     'detections', 'tree', 'catalog', 'latitude', 'longitude',
     'obstime_unix', 'image_width', 'image_height', 'min_alt_rad',
-    'initial_params',
-])
+    'initial_params', 'lens_altitude', 'pointing_azimuth', 'flip_h', 'flip_v',
+], defaults=(90.0, 0.0, False, False))
 
 
 def _rmsGatePx(diameter):
@@ -180,7 +183,8 @@ def _truncateDetections(detections, center_x, center_y, max_count):
             total += 1
         b = (b + 1) % DETECTED_STARS_RADIAL_BINS
         if b == 0 and all(taken[i] >= len(bin_lists[i]) for i in range(DETECTED_STARS_RADIAL_BINS)):
-            break   # every bin exhausted -- fewer than max_count candidates in total
+            break
+
 
     keep_parts = [bin_lists[b][:taken[b]] for b in range(DETECTED_STARS_RADIAL_BINS)]
     keep_idx = numpy.concatenate(keep_parts) if keep_parts else numpy.array([], dtype=int)
@@ -233,8 +237,8 @@ def _chiralityMismatchResult(best_mirror_count, coarse_radius):
         'success': False,
         'reason': 'chirality_mismatch',
         'message': ('Image appears mirrored relative to the expected '
-                    'orientation. Toggle exactly one of Config -> Image -> '
-                    'Flip Image Horizontally or Flip Image Vertically, '
+                    'overlay orientation. Toggle exactly one of '
+                    'Flip Overlay Horizontally or Flip Overlay Vertically, '
                     'then re-solve.'),
         'stars_matched': best_mirror_count,
         'final_match_radius': coarse_radius,
@@ -284,6 +288,38 @@ def _buildFitResult(final, n, rms, radius, partial):
     }
 
 
+def fitOrientations(fit, flip_h=False, flip_v=False):
+    """Compare validated fits for both handednesses.
+
+    The callback runs the same fitting stages for each orientation and returns
+    the usual fit result. Only successful fits participate in the comparison.
+
+    A vertical reflection equals a horizontal reflection plus 180 degrees
+    of roll. Keep the vertical flag to avoid equivalent settings jumping
+    between solves; searching roll and horizontal parity is complete.
+    """
+    successes, failures = [], []
+    for horizontal in (flip_h, not flip_h):
+        result = fit(horizontal, flip_v)
+        if result['success']:
+            successes.append(dict(result, flip_h=horizontal, flip_v=flip_v))
+        else:
+            failures.append(result)
+    if not successes:
+        # Prefer the actual fitting failure to a request to flip manually.
+        return max(failures, key=lambda r: (r['reason'] != 'chirality_mismatch', r['stars_matched']))
+    # A slightly lower residual alone cannot resolve two well-supported mirrors.
+    successes.sort(key=lambda r: (-r['stars_matched'], r['rms_px']))
+    if (len(successes) == 2 and successes[0]['stars_matched']
+            <= CHIRALITY_MIN_RATIO * successes[1]['stars_matched']):
+        return {
+            'success': False, 'reason': 'orientation_ambiguous',
+            'message': 'Star matches do not determine a reliable overlay orientation. Try a clearer frame.',
+            'stars_matched': successes[0]['stars_matched'],
+        }
+    return successes[0]
+
+
 class FitEngine(object):
     """One staged fit over a fixed SolveContext: coarse azimuth/chirality
     grid, two least-squares stages, seed-search fallbacks, and refinement
@@ -324,6 +360,32 @@ class FitEngine(object):
 
         return result
 
+    def fitWithOrientation(self, p0, diameter0):
+        original = self.ctx
+
+        def fit(flip_h, flip_v):
+            self.ctx = original._replace(flip_h=flip_h, flip_v=flip_v)
+            return self.fitWithFallbacks(p0, diameter0)
+
+        try:
+            return fitOrientations(fit, original.flip_h, original.flip_v)
+        finally:
+            self.ctx = original
+
+    def _visibleStars(self, alt, az):
+        visible = alt > self.ctx.min_alt_rad
+        if self.ctx.lens_altitude is not None and self.ctx.lens_altitude != 90.0:
+            camera_alt, _ = cameraAltAz(
+                alt, az, self.ctx.lens_altitude, self.ctx.pointing_azimuth)
+            visible &= camera_alt > 0.0  # VirtualSky clips to the lens hemisphere
+        return numpy.flatnonzero(visible)
+
+    def _project(self, alt, az, params, mirror=False):
+        ctx = self.ctx
+        return projectToPixels(alt, az, params, ctx.image_width, ctx.image_height,
+                               mirror=mirror, lens_altitude=ctx.lens_altitude,
+                               pointing_azimuth=ctx.pointing_azimuth, flip_h=ctx.flip_h, flip_v=ctx.flip_v)
+
     def _matchAtParams(self, params, radius, precomputed_alt_az=None):
         ctx = self.ctx
         if precomputed_alt_az is not None:
@@ -333,9 +395,8 @@ class FitEngine(object):
                                    ctx.longitude + params[2], ctx.obstime_unix)
             self.predict_calls += 1
 
-        visible = numpy.flatnonzero(alt > ctx.min_alt_rad)
-        x, y = projectToPixels(alt[visible], az[visible], params,
-                               ctx.image_width, ctx.image_height)
+        visible = self._visibleStars(alt, az)
+        x, y = self._project(alt[visible], az[visible], params)
         self.predict_calls += 1
         pred_m, det_m = _matchStars(ctx.detections, numpy.column_stack([x, y]), radius)
         return visible[pred_m], det_m
@@ -349,7 +410,7 @@ class FitEngine(object):
         alt, az = predictAltAz(ctx.catalog[cat_idx], ctx.latitude + params[1],
                                ctx.longitude + params[2], ctx.obstime_unix)
         self.predict_calls += 1
-        x, y = projectToPixels(alt, az, params, ctx.image_width, ctx.image_height)
+        x, y = self._project(alt, az, params)
         self.predict_calls += 1
         resid = numpy.column_stack([x, y]) - ctx.detections[det_idx, :2]
         rms = float(numpy.sqrt(numpy.mean(numpy.sum(resid ** 2, axis=1))))
@@ -387,7 +448,7 @@ class FitEngine(object):
                 self.predict_calls += 1
             else:
                 alt, az = fixed_alt_az
-            x, y = projectToPixels(alt, az, trial, ctx.image_width, ctx.image_height)
+            x, y = self._project(alt, az, trial)
             return numpy.column_stack([x, y]).ravel() - target_xy.ravel()
 
         x0 = _feasibleStart(params[free_idx], lower, upper)
@@ -407,7 +468,7 @@ class FitEngine(object):
         alt, az = predictAltAz(ctx.catalog, ctx.latitude + p0[1],
                                ctx.longitude + p0[2], ctx.obstime_unix)
         self.predict_calls += 1
-        visible = numpy.flatnonzero(alt > ctx.min_alt_rad)
+        visible = self._visibleStars(alt, az)
         alt_v, az_v = alt[visible], az[visible]
 
         best = {'count': -1, 'az': float(p0[0])}
@@ -424,8 +485,7 @@ class FitEngine(object):
             trial = p0.copy()
             trial[0] = p0[0] + d_az
             for mirror in (False, True):
-                x, y = projectToPixels(alt_v, az_v, trial, ctx.image_width,
-                                       ctx.image_height, mirror=mirror)
+                x, y = self._project(alt_v, az_v, trial, mirror=mirror)
                 self.predict_calls += 1
                 count = _countMatches(ctx.tree, numpy.column_stack([x, y]), radius)
                 if mirror:
@@ -446,7 +506,7 @@ class FitEngine(object):
         alt, az = predictAltAz(
             ctx.catalog, ctx.latitude + p0[1], ctx.longitude + p0[2], ctx.obstime_unix)
         self.predict_calls += 1
-        visible = numpy.flatnonzero(alt > ctx.min_alt_rad)
+        visible = self._visibleStars(alt, az)
         alt_v, az_v = alt[visible], az[visible]
 
         best = None
@@ -468,8 +528,7 @@ class FitEngine(object):
                         trial = trial0.copy()
                         trial[4] = p0[4] + fx * diameter0
                         trial[5] = p0[5] + fy * diameter0
-                        x, y = projectToPixels(alt_v, az_v, trial,
-                                               ctx.image_width, ctx.image_height)
+                        x, y = self._project(alt_v, az_v, trial)
                         self.predict_calls += 1
                         count = _countMatches(
                             ctx.tree, numpy.column_stack([x, y]), radius)

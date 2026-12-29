@@ -5,16 +5,21 @@ from datetime import timezone
 import io
 import tempfile
 import json
+import hashlib
 from collections import OrderedDict
 from functools import wraps
 import time
 import math
 import base64
 from pathlib import Path
+from types import SimpleNamespace
 import socket
 import ipaddress
 import re
+import stat
 import threading
+import uuid
+from dataclasses import replace
 import psutil
 import dbus
 import ephem
@@ -26,12 +31,31 @@ from ..version import __version__
 from .. import constants
 from .. import asi676mc
 from .. import asi676mc_calibration
-from ..processing import ImageProcessor
+from ..charts import (BUILTIN_CHARTS, build_chart_data, chart_configuration, chart_definitions,
+                      chart_editor_context, chart_overlay_context, chart_page_context,
+                      validate_chart_configuration)
+from ..sensor_slots import SENSOR_LETTERS, SENSOR_FIELDS, sensor_form_data
+from .. import dark_automation
 from ..lens_solver import IndiAllSkyLensSolver
 from ..lens_solver import parseSolverRequestValues
 from ..lens_solver import applySolvedValuesToConfig
 from ..panorama import panoramaSourceCircleClipped
 from ..panorama import validatePanoramaMiniTimelapseRequest
+from ..dark_library import DarkInventoryFrame
+from ..dark_library import COVERAGE_ACCEPTABLE
+from ..dark_library import COVERAGE_EXACT
+from ..dark_library import DEFAULT_TEMPERATURE_RANGE
+from ..dark_library import analysis_context
+from ..dark_library import analyze_dark_plan
+from ..dark_library import build_dark_plan
+from ..dark_library import camera_temperature_preferences
+from ..dark_library import frame_matches_plan_profile
+from ..dark_library import frame_origin
+from ..dark_library import update_camera_temperature_preferences
+from ..dark_library import validate_temperature_range
+from ..capture_state import CameraCapabilities
+from ..capture_state import build_effective_capture_state
+from ..temperature import resolve_temperature
 
 from cryptography.fernet import InvalidToken
 
@@ -52,6 +76,7 @@ from flask_login import login_required
 from flask_login import current_user
 
 from .misc import login_optional_media
+from .misc import admin_required
 
 from . import db
 
@@ -69,6 +94,7 @@ from .models import IndiAllSkyDbFitsImageTable
 from .models import IndiAllSkyDbPanoramaImageTable
 from .models import IndiAllSkyDbPanoramaVideoTable
 from .models import IndiAllSkyDbThumbnailTable
+from .models import IndiAllSkyDbStateTable
 from .models import IndiAllSkyDbTaskQueueTable
 from .models import IndiAllSkyDbNotificationTable
 from .models import IndiAllSkyDbUserTable
@@ -94,6 +120,7 @@ from sqlalchemy.sql.expression import false as sa_false
 from sqlalchemy.sql.expression import null as sa_null
 
 from .forms import IndiAllskyConfigForm
+from .forms import IndiAllskyChartConfigForm
 from .forms import IndiAllskyImageViewer
 from .forms import IndiAllskyImageViewerPreload
 from .forms import IndiAllskyFitsImageViewer
@@ -126,6 +153,7 @@ from .forms import IndiAllskyConfigRestoreForm
 from .forms import IndiAllskyIndiServerChangeForm
 from .forms import IndiAllskyAsi676mcCalibrationForm
 
+from .companion import CompanionView, companion_status
 from .base_views import BaseView
 from .base_views import TemplateView
 from .base_views import FormView
@@ -191,6 +219,17 @@ def _calibration_owner():
     if not owner_token:
         owner_token = os.urandom(16).hex()
         session['asi676mc_calibration_owner'] = owner_token
+    return 'browser:{0}'.format(owner_token)
+
+
+def _dark_automation_owner():
+    """Return the owner allowed to inspect or cancel one dark run."""
+    if current_user.is_authenticated:
+        return 'user:{0}'.format(current_user.username)
+    owner_token = session.get('dark_automation_owner')
+    if not owner_token:
+        owner_token = os.urandom(16).hex()
+        session['dark_automation_owner'] = owner_token
     return 'browser:{0}'.format(owner_token)
 
 
@@ -294,6 +333,10 @@ class IndexCanvasView(TemplateView):
         refreshInterval_ms = math.ceil(self.indi_allsky_config.get('CCD_EXPOSURE_MAX', 15.0)) * 1000
         context['refreshInterval'] = refreshInterval_ms + 1000  # additional time for exposures to download
 
+        context['chart_overlays'] = chart_overlay_context(
+            self.indi_allsky_config, self.camera.data, is_local=self.camera.local,
+            browser_overlays=self.latest_image_view == 'indi_allsky.js_latest_image_view')
+
         return context
 
 
@@ -311,7 +354,7 @@ class JsonLatestImageView(JsonView):
     def get_objects(self):
         camera_id = int(request.args['camera_id'])
         history_seconds = int(request.args.get('limit_s', self.history_seconds))
-        night = bool(int(request.args.get('night', 1)))
+        requested_night = request.args.get('night', '1')
 
         # sanity check
         if history_seconds > 86400:
@@ -319,6 +362,7 @@ class JsonLatestImageView(JsonView):
 
 
         self.cameraSetup(camera_id=camera_id)
+        night = self.camera_is_night if requested_night == 'auto' else bool(int(requested_night))
 
 
         no_image_message = 'No Image for 15 minutes'
@@ -338,24 +382,10 @@ class JsonLatestImageView(JsonView):
         }
 
 
-        if self.indi_allsky_config.get('FOCUS_MODE', False):
-            latest_image_uri = Path('images/latest.{0}'.format(self.indi_allsky_config.get('IMAGE_FILE_TYPE', 'jpg')))
-
-            image_dir = Path(self.indi_allsky_config['IMAGE_FOLDER']).absolute()
-            latest_image_p = image_dir.joinpath(latest_image_uri.name)
-
-            if latest_image_p.exists():
-                # use latest image if it exists
-                max_age = self.camera_now - timedelta(seconds=history_seconds)
-                if latest_image_p.stat().st_mtime > max_age.timestamp():
-
-                    data['latest_image']['url'] = '{0:s}?{1:d}'.format(str(latest_image_uri), int(datetime.timestamp(self.camera_now)))
-                    data['latest_image']['message'] = ''
-                    return data
-                else:
-                    return data
-            else:
-                return data
+        if self.indi_allsky_config.get('FOCUS_MODE', False) and self.local_indi_allsky:
+            if self.live_file_allowed:
+                self.setLiveFile(data['latest_image'], history_seconds)
+            return data
 
 
         if self.capture_pause:
@@ -382,80 +412,76 @@ class JsonLatestImageView(JsonView):
                     data['latest_image']['message'] = 'Daytime capture disabled.<br><div class="tw:text-warning">Night starts in {0:0.1f} hours.</div>'.format(delta_sun_set.total_seconds() / 3600)
                 else:
                     data['latest_image']['message'] = 'Daytime capture disabled.<br><div class="tw:text-warning">Sun never sets.</div>'
+                return data
 
             elif self.daytime_capture and not self.daytime_capture_save:
-                if self.web_nonlocal_images:
-                    if not self.verify_admin_network():
-                        # only show locally hosted assets if coming from admin networks
-                        return data
-
-                # images are not stored in the DB in this condition
-                latest_image_uri = Path(self.latest_image_t.format(self.indi_allsky_config.get('IMAGE_FILE_TYPE', 'jpg')))
-
-                image_dir = Path(self.indi_allsky_config['IMAGE_FOLDER']).absolute()
-                latest_image_p = image_dir.joinpath(latest_image_uri.name)
-
-
-                if not latest_image_p.exists():
-                    return data
-
-
-                # use latest image if it exists
-                data['latest_image']['url'] = '{0:s}?{1:d}'.format(str(latest_image_uri), int(time.time()))
-
-                max_age = self.camera_now - timedelta(seconds=history_seconds)
-                if latest_image_p.stat().st_mtime > max_age.timestamp():
-                    data['latest_image']['message'] = ''
-                else:
-                    data['latest_image']['message'] = 'Image is out of date'
-
+                if self.live_file_allowed:
+                    self.setLiveFile(data['latest_image'], history_seconds, allow_stale=True)
                 return data
 
 
         # use database
-        latest_image_data = self.getLatestImage(camera_id, history_seconds)
+        latest_image_data = self.getLatestImage(camera_id, history_seconds, not_after=self.camera_now)
         if latest_image_data.get('url'):
             data['latest_image']['url'] = latest_image_data['url']
             data['latest_image']['width'] = latest_image_data['width']
             data['latest_image']['height'] = latest_image_data['height']
             data['latest_image']['message'] = ''
+            if 'label_bounds' in latest_image_data:
+                data['latest_image']['label_bounds'] = latest_image_data['label_bounds']
 
 
         return data
 
 
-    def getLatestImage(self, camera_id, history_seconds):
-        camera_now_minus_seconds = self.camera_now - timedelta(seconds=history_seconds)
+    @property
+    def local_images_allowed(self):
+        return not self.web_nonlocal_images or (
+            self.web_local_images_admin and self.verify_admin_network()
+        )
 
+    @property
+    def live_file_allowed(self):
+        if not self.local_indi_allsky or not self.local_images_allowed:
+            return False
+        active = IndiAllSkyDbCameraTable.query.filter_by(local=True).order_by(
+            IndiAllSkyDbCameraTable.connectDate.desc(), IndiAllSkyDbCameraTable.id.desc(),
+        ).first()
+        return active is not None and active.id == self.camera.id
+
+    def setLiveFile(self, entry, history_seconds, allow_stale=False):
+        uri = Path(self.latest_image_t.format(self.indi_allsky_config.get('IMAGE_FILE_TYPE', 'jpg')))
+        try:
+            stamp = (Path(self.indi_allsky_config['IMAGE_FOLDER']) / uri.name).stat()
+        except OSError:
+            return
+        stale = stamp.st_mtime <= (self.camera_now - timedelta(seconds=history_seconds)).timestamp()
+        if stamp.st_mtime > self.camera_now.timestamp() or (stale and not allow_stale):
+            return
+        entry['url'] = '{0}?v={1}'.format(uri, stamp.st_mtime_ns)
+        entry['message'] = 'Image is out of date' if stale else ''
+
+
+    def getLatestImage(self, camera_id, history_seconds, not_after=None, *, include_sensor_data=False):
         latest_image_q = self.model.query\
             .join(self.model.camera)\
-            .filter(
-                and_(
-                    IndiAllSkyDbCameraTable.id == camera_id,
-                    self.model.createDate > camera_now_minus_seconds,
-                )
-            )
+            .filter(IndiAllSkyDbCameraTable.id == camera_id)
+        if history_seconds is not None:
+            latest_image_q = latest_image_q.filter(self.model.createDate > self.camera_now - timedelta(seconds=history_seconds))
+        if not_after is not None:
+            latest_image_q = latest_image_q.filter(self.model.createDate <= not_after)
 
 
-        local = True  # default to local assets
-        if self.web_nonlocal_images:
-            if self.web_local_images_admin and self.verify_admin_network():
-                pass
-            else:
-                local = False
-
-                # Do not serve local assets
-                latest_image_q = latest_image_q\
-                    .filter(
-                        or_(
-                            self.model.remote_url != sa_null(),
-                            self.model.s3_key != sa_null(),
-                        )
-                    )
+        local = self.local_images_allowed
+        if not local:
+            latest_image_q = latest_image_q.filter(or_(
+                self.model.remote_url != sa_null(),
+                self.model.s3_key != sa_null(),
+            ))
 
 
         latest_image = latest_image_q\
-            .order_by(self.model.createDate.desc())\
+            .order_by(self.model.createDate.desc(), self.model.id.desc())\
             .first()
 
 
@@ -475,8 +501,26 @@ class JsonLatestImageView(JsonView):
             'width' : latest_image.width,
             'height' : latest_image.height,
         }
+        bounds = (latest_image.data or {}).get('chart_label_bounds')
+        if bounds:
+            image_data['label_bounds'] = bounds
 
+        if getattr(self, 'include_frame_id', False):
+            image_data['id'] = latest_image.id
+        if not_after is not None:
+            image_data['create_date'] = latest_image.createDate
+            image_data['utc_offset'] = latest_image.data.get('utc_offset') if isinstance(latest_image.data, dict) else None
+        if include_sensor_data and not latest_image.exclude:
+            image_data['sensor_data'] = latest_image.data
         return image_data
+
+
+class JsonCompanionView(JsonLatestImageView):
+    decorators = [login_optional_media]
+    include_frame_id = True
+
+    def get_objects(self):
+        return companion_status(self)
 
 
 class IndexImgView(TemplateView):
@@ -492,6 +536,10 @@ class IndexImgView(TemplateView):
         refreshInterval_ms = math.ceil(self.indi_allsky_config.get('CCD_EXPOSURE_MAX', 15.0)) * 1000
         context['refreshInterval'] = refreshInterval_ms + 1000  # additional time for exposures to download
 
+        context['chart_overlays'] = chart_overlay_context(
+            self.indi_allsky_config, self.camera.data, is_local=self.camera.local,
+            browser_overlays=self.latest_image_view == 'indi_allsky.js_latest_image_view')
+
         return context
 
 
@@ -503,6 +551,13 @@ class VirtualSkyView(TemplateView):
     def get_context(self):
         context = super(VirtualSkyView, self).get_context()
 
+        # The service worker serves cached scripts first; content versions keep
+        # new page settings paired with the matching renderer after updates.
+        context['virtualsky_scripts'] = {
+            name: hashlib.sha256((Path(app.static_folder) / name).read_bytes()).hexdigest()
+            for name in ('virtualsky/virtualsky.min.js', 'js/virtualsky-calibration.js', 'virtualsky/virtualsky-planets.js')
+        }
+
         context['image_loop_view'] = self.image_loop_view
 
 
@@ -512,6 +567,8 @@ class VirtualSkyView(TemplateView):
 
         data = {
             'AZIMUTH_ANGLE'         : self.camera.az,
+            'POINTING_AZIMUTH'      : self.camera.data.get('vs_pointing_azimuth', 0.0),
+            'RADIAL_DISTORTION'     : self.camera.data.get('vs_radial_distortion', 0.0),
             'IMAGE_CIRCLE_DIAMETER' : self.camera.data.get('vs_image_circle_diameter', 3500),
             'LATITUDE_OFFSET'       : self.camera.data.get('vs_latitude_offset', 0.0),
             'LONGITUDE_OFFSET'      : self.camera.data.get('vs_longitude_offset', 0.0),
@@ -524,11 +581,29 @@ class VirtualSkyView(TemplateView):
             'SHOWSTARLABELS'        : self.camera.data.get('vs_showstarlabels', True),
             'SHOWPLANETS'           : self.camera.data.get('vs_showplanets', True),
             'SHOWPLANETLABELS'      : self.camera.data.get('vs_showplanetlabels', True),
-            #'FLIP_NS'               : self.camera.data.get('vs_flip_ns', False),
-            #'FLIP_EW'               : self.camera.data.get('vs_flip_ew', False),
+            'FLIP_H'                : self.camera.data.get('vs_flip_h', False),
+            'FLIP_V'                : self.camera.data.get('vs_flip_v', False),
         }
 
         context['form_virtualsky'] = IndiAllskyVirtualSkyHelperForm(data=data)
+        context['camera_altitude'] = self.camera.alt if self.camera.alt is not None else 90.0
+        context['lens_calibration'] = self.camera.data.get('vs_calibration')
+        context['lens_calibration_enabled'] = self.camera.data.get('vs_calibration_enabled', False)
+        context['calibration_camera_uuid'] = getattr(self.camera, 'uuid', '')
+        mask = self.indi_allsky_config.get('IMAGE_CIRCLE_MASK', {})
+        context['overlay_image_mask'] = None
+        if self.camera.local and mask.get('ENABLE') and mask.get('OPACITY', 100) == 100 and not mask.get('OUTLINE'):
+            # The image mask is applied after rotation/flipping/cropping, before
+            # scaling and borders. Detection masks/ROIs are not display masks.
+            focus_mode = self.indi_allsky_config.get('FOCUS_MODE', False)
+            context['overlay_image_mask'] = [
+                mask.get('DIAMETER', 3000),
+                self.indi_allsky_config.get('LENS_OFFSET_X', 0),
+                self.indi_allsky_config.get('LENS_OFFSET_Y', 0),
+                100 if focus_mode else self.indi_allsky_config.get('IMAGE_SCALE', 100),
+                *[0 if focus_mode else self.indi_allsky_config.get('IMAGE_BORDER', {}).get(k, 0)
+                    for k in ('TOP', 'RIGHT', 'BOTTOM', 'LEFT')]]
+        context['precession'] = self.camera.data.get('vs_precession', False)
 
 
         refreshInterval_ms = math.ceil(self.indi_allsky_config.get('CCD_EXPOSURE_MAX', 15.0)) * 1000
@@ -541,7 +616,7 @@ class VirtualSkyView(TemplateView):
 
 
         ### Calculate time offset
-        context['time_offset'] = self.camera.utc_offset - datetime.now().astimezone().utcoffset().total_seconds()
+        context['time_offset'] = self.camera_time_offset
 
 
         return context
@@ -632,7 +707,7 @@ class LatestRawImageRedirect(LatestImageRedirect):
 
 class LatestThumbnailRedirect(LatestImageRedirect):
 
-    def getLatestImage(self, camera_id):
+    def getLatestImage(self, camera_id, night=None):
         latest_image_thumbnail_entry = db.session.query(
             IndiAllSkyDbImageTable,
             IndiAllSkyDbThumbnailTable,
@@ -910,6 +985,572 @@ class CamerasView(TemplateView):
         return context
 
 
+def _dark_inventory_frame(frame_type, frame, exists):
+    return DarkInventoryFrame(
+        frame_type=frame_type,
+        frame_id=frame.id,
+        camera_id=frame.camera_id,
+        active=bool(frame.active),
+        exists=exists,
+        bit_depth=frame.bitdepth,
+        exposure=float(frame.exposure),
+        gain=float(frame.gain),
+        binning=int(frame.binmode),
+        temperature=frame.temp,
+        width=frame.width,
+        height=frame.height,
+        create_date=frame.createDate,
+        origin=frame_origin(frame),
+    )
+
+
+def _dark_inventory_for_camera(camera_id):
+    inventory = []
+    frame_models = (
+        ('dark', IndiAllSkyDbDarkFrameTable),
+        ('bpm', IndiAllSkyDbBadPixelMapTable),
+    )
+    for frame_type, model in frame_models:
+        frames = model.query.filter(model.camera_id == int(camera_id)).all()
+        for frame in frames:
+            try:
+                exists = frame.getFilesystemPath().is_file()
+            except OSError:
+                exists = False
+            inventory.append(_dark_inventory_frame(frame_type, frame, exists))
+    return inventory
+
+
+def _dark_temperature_reading(camera_id, config, max_age=timedelta(minutes=15)):
+    latest_image = IndiAllSkyDbImageTable.query\
+        .filter(IndiAllSkyDbImageTable.camera_id == int(camera_id))\
+        .filter(IndiAllSkyDbImageTable.createDate > (datetime.now() - max_age))\
+        .order_by(IndiAllSkyDbImageTable.createDate.desc())\
+        .first()
+    if latest_image is None:
+        return None
+    # Images are stored with the value of the script if one is configured.
+    script_temperature = latest_image.temp if config.get('CCD_TEMP_SCRIPT') else None
+    return resolve_temperature(latest_image.temp, script_temperature)
+
+
+def _dark_current_temperature(camera_id, config):
+    reading = _dark_temperature_reading(camera_id, config)
+    return reading.value if reading is not None else None
+
+
+def _dark_temperature_series_available(camera_id, config, reading):
+    """Report whether the camera has a temperature sensor.
+
+    A series measures the temperature itself. After a pause an older image is
+    enough to know that the camera reports one.
+    """
+    if reading is None:
+        reading = _dark_temperature_reading(camera_id, config, max_age=timedelta(days=30))
+    return reading is not None and reading.category != 'unavailable'
+
+
+def _dark_validate_temperature_series(options, reading, camera_id, config):
+    if options['capture_mode'] != dark_automation.CAPTURE_MODE_TEMPERATURE_SERIES:
+        return
+    if not _dark_temperature_series_available(camera_id, config, reading):
+        raise dark_automation.DarkAutomationError(
+            'Temperature-series capture needs a camera temperature reading. '
+            'Wait for the next exposure and try again.'
+        )
+
+
+def _dark_default_temperature_target(config):
+    if not config.get('CCD_COOLING'):
+        return None
+    try:
+        target = float(config.get('CCD_TEMP', 15.0))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(target):
+        return None
+    return max(
+        dark_automation.MIN_TEMPERATURE_TARGET,
+        min(dark_automation.MAX_TEMPERATURE_TARGET, target),
+    )
+
+
+def _dark_capture_options(
+        request_data,
+        config,
+        capabilities,
+        temperature_range_default=DEFAULT_TEMPERATURE_RANGE,
+        temperature_step_default=None,
+):
+    configured_maximum = float(config.get('CCD_EXPOSURE_MAX', 15.0))
+    if capabilities.exposure_max is not None:
+        configured_maximum = min(configured_maximum, float(capabilities.exposure_max))
+    configured_maximum = max(1.0, configured_maximum)
+    try:
+        exposure_max = float(request_data.get('exposure_max', configured_maximum))
+        exposure_step = float(request_data.get('exposure_step', 5.0))
+    except (TypeError, ValueError):
+        raise dark_automation.DarkAutomationError('Enter valid exposure maximum and step values')
+    if not math.isfinite(exposure_max) or exposure_max < 1.0:
+        raise dark_automation.DarkAutomationError('The exposure maximum must be at least 1 second')
+    if exposure_max > configured_maximum + 0.000001:
+        raise dark_automation.DarkAutomationError(
+            'The dark exposure maximum cannot exceed the current configured camera maximum'
+        )
+    if not math.isfinite(exposure_step) or exposure_step < 1.0:
+        raise dark_automation.DarkAutomationError('The exposure step must be at least 1 second')
+
+    try:
+        temperature_range = validate_temperature_range(
+            request_data.get('temperature_range', temperature_range_default),
+        )
+    except ValueError as error:
+        raise dark_automation.DarkAutomationError(str(error))
+    if temperature_step_default is None:
+        temperature_step_default = temperature_range
+
+    capture_order = str(request_data.get('capture_order') or 'long_first')
+    if capture_order not in dark_automation.CAPTURE_ORDERS:
+        raise dark_automation.DarkAutomationError('Select a valid capture order')
+    temperature_policy = str(request_data.get('temperature_policy') or 'recommended')
+    if temperature_policy not in dark_automation.TEMPERATURE_POLICIES:
+        raise dark_automation.DarkAutomationError('Select a valid temperature policy')
+    capture_mode = str(
+        request_data.get('capture_mode') or dark_automation.CAPTURE_MODE_SINGLE
+    )
+    if capture_mode not in dark_automation.CAPTURE_MODES:
+        raise dark_automation.DarkAutomationError('Select a valid dark capture mode')
+    if capture_mode != dark_automation.CAPTURE_MODE_TEMPERATURE_SERIES:
+        try:
+            temperature_delta = float(request_data.get(
+                'temperature_delta',
+                temperature_step_default,
+            ))
+        except (TypeError, ValueError):
+            temperature_delta = temperature_range
+        if (
+                not math.isfinite(temperature_delta)
+                or temperature_delta < dark_automation.MIN_TEMPERATURE_DELTA
+                or temperature_delta > dark_automation.MAX_TEMPERATURE_DELTA
+        ):
+            temperature_delta = temperature_range
+        temperature_target = None
+    else:
+        try:
+            temperature_delta = float(request_data.get(
+                'temperature_delta',
+                temperature_step_default,
+            ))
+        except (TypeError, ValueError):
+            raise dark_automation.DarkAutomationError('Enter a valid temperature step')
+        if (
+                not math.isfinite(temperature_delta)
+                or temperature_delta < dark_automation.MIN_TEMPERATURE_DELTA
+                or temperature_delta > dark_automation.MAX_TEMPERATURE_DELTA
+        ):
+            raise dark_automation.DarkAutomationError(
+                'Choose a temperature step between {0:g} and {1:g}°C.'.format(
+                    dark_automation.MIN_TEMPERATURE_DELTA,
+                    dark_automation.MAX_TEMPERATURE_DELTA,
+                )
+            )
+        temperature_target_value = request_data.get('temperature_target')
+        if temperature_target_value is None or temperature_target_value == '':
+            temperature_target = None
+        else:
+            try:
+                temperature_target = float(temperature_target_value)
+            except (TypeError, ValueError):
+                raise dark_automation.DarkAutomationError('Enter a valid target sensor temperature')
+            if (
+                    not math.isfinite(temperature_target)
+                    or temperature_target < dark_automation.MIN_TEMPERATURE_TARGET
+                    or temperature_target > dark_automation.MAX_TEMPERATURE_TARGET
+            ):
+                raise dark_automation.DarkAutomationError(
+                    'Target sensor temperature must be between {0:g} and {1:g}°C.'.format(
+                        dark_automation.MIN_TEMPERATURE_TARGET,
+                        dark_automation.MAX_TEMPERATURE_TARGET,
+                    )
+                )
+    return {
+        'exposure_max': exposure_max,
+        'exposure_step': exposure_step,
+        'exposure_delay': dark_automation.validate_exposure_delay(request_data.get('exposure_delay', 0.0)),
+        'capture_order': capture_order,
+        'temperature_range': temperature_range,
+        'temperature_policy': temperature_policy,
+        'capture_mode': capture_mode,
+        'temperature_delta': float(round(temperature_delta, 3)),
+        'temperature_target': (
+            None if temperature_target is None else float(round(temperature_target, 3))
+        ),
+    }
+
+
+def _dark_request_data():
+    """Return the posted JSON object, or an empty one that the checks then refuse."""
+    request_data = request.get_json(silent=True)
+    return request_data if isinstance(request_data, dict) else {}
+
+
+def _dark_requested_analysis(view, request_data):
+    """Check the settings of a plan or start request and compare them with the library."""
+    temperature_preferences = camera_temperature_preferences(view.camera)
+    options = _dark_capture_options(
+        request_data,
+        view.indi_allsky_config,
+        CameraCapabilities.from_camera(view.camera),
+        temperature_range_default=temperature_preferences['temperature_range'],
+        temperature_step_default=temperature_preferences['temperature_step'],
+    )
+    temperature_reading = _dark_temperature_reading(view.camera.id, view.indi_allsky_config)
+    _dark_validate_temperature_series(
+        options, temperature_reading, view.camera.id, view.indi_allsky_config,
+    )
+    temperature = None
+    if temperature_reading is not None and options['temperature_policy'] == 'recommended':
+        temperature = temperature_reading.value
+    capabilities, capture_state, coverage = _build_dark_analysis(
+        view.indi_allsky_config,
+        view.camera,
+        quality=str(request_data.get('quality') or 'balanced'),
+        temperature=temperature,
+        exposure_max=options['exposure_max'],
+        exposure_step=options['exposure_step'],
+        temperature_range=options['temperature_range'],
+    )
+    return temperature_preferences, options, temperature_reading, capabilities, capture_state, coverage
+
+
+def _build_dark_analysis(
+        config,
+        camera,
+        quality='balanced',
+        temperature=None,
+        exposure_max=None,
+        exposure_step=5.0,
+        temperature_range=DEFAULT_TEMPERATURE_RANGE,
+):
+    capabilities = CameraCapabilities.from_camera(camera)
+    capture_state = build_effective_capture_state(
+        config,
+        capabilities,
+        exposure_max=exposure_max,
+        exposure_step=exposure_step,
+    )
+    dark_plan = build_dark_plan(
+        capture_state,
+        capabilities,
+        camera.id,
+        quality=quality,
+        temperature_range=temperature_range,
+    )
+    coverage = analyze_dark_plan(
+        dark_plan,
+        _dark_inventory_for_camera(camera.id),
+        temperature=temperature,
+    )
+    return capabilities, capture_state, coverage
+
+
+def _dark_library_selection_ids(selection):
+    selected_ids = {
+        ('dark', int(frame_id)) for frame_id in selection.get('dark_ids', ())
+    }
+    selected_ids.update(
+        ('bpm', int(frame_id)) for frame_id in selection.get('bpm_ids', ())
+    )
+    return selected_ids
+
+
+def _dark_library_coverage_comparison(camera, config, before_inventory, after_inventory):
+    capabilities = CameraCapabilities.from_camera(camera)
+    capture_state = build_effective_capture_state(config, capabilities)
+    temperature_preferences = camera_temperature_preferences(camera)
+    plan = build_dark_plan(
+        capture_state,
+        capabilities,
+        camera.id,
+        quality='balanced',
+        temperature_range=temperature_preferences['temperature_range'],
+    )
+    current_temperature = _dark_current_temperature(camera.id, config)
+    before = analyze_dark_plan(plan, before_inventory, temperature=current_temperature)
+    after = analyze_dark_plan(plan, after_inventory, temperature=current_temperature)
+    return {
+        'target_count': len(plan.targets),
+        'before_structural_missing': len(before.structural_completion_targets),
+        'after_structural_missing': len(after.structural_completion_targets),
+        'before_temperature_additions': len(before.completion_targets),
+        'after_temperature_additions': len(after.completion_targets),
+        'after_structural_ready': sum(
+            1 for coverage in after.structural_target_coverages
+            if coverage.status in (COVERAGE_EXACT, COVERAGE_ACCEPTABLE)
+        ),
+        'temperature_checked': bool(
+            current_temperature is not None
+            or any(target.temperature is not None for target in plan.targets)
+        ),
+    }
+
+
+def _dark_library_removal_coverage(camera, config, selection):
+    selected_ids = _dark_library_selection_ids(selection)
+    inventory = tuple(_dark_inventory_for_camera(camera.id))
+    remaining_inventory = tuple(
+        frame for frame in inventory
+        if (frame.frame_type, int(frame.frame_id)) not in selected_ids
+    )
+    comparison = _dark_library_coverage_comparison(
+        camera,
+        config,
+        inventory,
+        remaining_inventory,
+    )
+    before_structural_missing = comparison['before_structural_missing']
+    after_structural_missing = comparison['after_structural_missing']
+    before_temperature_additions = comparison['before_temperature_additions']
+    after_temperature_additions = comparison['after_temperature_additions']
+    temperature_checked = comparison['temperature_checked']
+
+    if after_structural_missing > before_structural_missing:
+        level = 'danger'
+        message = (
+            'This would leave {0:d} more recommended master set{1:s} missing. '
+            'After deletion, {2:d} of {3:d} remain covered.'
+        ).format(
+            after_structural_missing - before_structural_missing,
+            '' if after_structural_missing - before_structural_missing == 1 else 's',
+            comparison['after_structural_ready'],
+            comparison['target_count'],
+        )
+    elif temperature_checked and after_temperature_additions > before_temperature_additions:
+        level = 'warning'
+        message = (
+            'Gain and exposure coverage stays complete, but the current temperature would need '
+            '{0:d} more master set{1:s}.'
+        ).format(
+            after_temperature_additions - before_temperature_additions,
+            '' if after_temperature_additions - before_temperature_additions == 1 else 's',
+        )
+    else:
+        level = 'safe'
+        message = (
+            'This selection does not reduce recommended gain and exposure coverage'
+            + (
+                ' or temperature coverage.'
+                if temperature_checked
+                else '. Temperature coverage cannot be checked now.'
+            )
+        )
+
+    return {'level': level, 'message': message}
+
+
+def _dark_library_eligibility_coverage(camera, config, selection, active):
+    selected_ids = _dark_library_selection_ids(selection)
+    inventory = tuple(_dark_inventory_for_camera(camera.id))
+    revised_inventory = tuple(
+        replace(frame, active=bool(active))
+        if (frame.frame_type, int(frame.frame_id)) in selected_ids else frame
+        for frame in inventory
+    )
+    comparison = _dark_library_coverage_comparison(
+        camera,
+        config,
+        inventory,
+        revised_inventory,
+    )
+    before_structural_missing = comparison['before_structural_missing']
+    after_structural_missing = comparison['after_structural_missing']
+    before_temperature_additions = comparison['before_temperature_additions']
+    after_temperature_additions = comparison['after_temperature_additions']
+    temperature_checked = comparison['temperature_checked']
+    structural_change = after_structural_missing - before_structural_missing
+    temperature_change = after_temperature_additions - before_temperature_additions
+
+    if active:
+        if structural_change < 0:
+            level = 'safe'
+            message = (
+                'This restores coverage for {0:d} recommended master set{1:s}.'
+            ).format(-structural_change, '' if structural_change == -1 else 's')
+        elif temperature_checked and temperature_change < 0:
+            level = 'safe'
+            message = (
+                'Gain and exposure coverage is unchanged, and the current temperature would need '
+                '{0:d} fewer master set{1:s}.'
+            ).format(-temperature_change, '' if temperature_change == -1 else 's')
+        else:
+            level = 'safe'
+            message = (
+                'These sets can be used again, but do not change the current recommendation. '
+                'They may match another temperature or future setup.'
+            )
+    elif structural_change > 0:
+        level = 'danger'
+        message = (
+            'This would leave {0:d} more recommended master set{1:s} missing.'
+        ).format(structural_change, '' if structural_change == 1 else 's')
+    elif temperature_checked and temperature_change > 0:
+        level = 'warning'
+        message = (
+            'Gain and exposure coverage stays complete, but the current temperature would need '
+            '{0:d} more master set{1:s}.'
+        ).format(temperature_change, '' if temperature_change == 1 else 's')
+    else:
+        level = 'safe'
+        message = (
+            'This does not reduce current coverage. The files stay stored and can be activated again.'
+        )
+
+    return {'level': level, 'message': message}
+
+
+def _dark_task_candidates():
+    state_list = (
+        TaskQueueState.MANUAL,
+        TaskQueueState.QUEUED,
+        TaskQueueState.RUNNING,
+        TaskQueueState.SUCCESS,
+        TaskQueueState.FAILED,
+        TaskQueueState.EXPIRED,
+    )
+    # Dark-library jobs always use MAIN. Keeping the queue filter here avoids
+    # materializing the much larger image, video, and upload histories.
+    return IndiAllSkyDbTaskQueueTable.query\
+        .filter(IndiAllSkyDbTaskQueueTable.queue == TaskQueueQueue.MAIN)\
+        .filter(IndiAllSkyDbTaskQueueTable.state.in_(state_list))\
+        .order_by(IndiAllSkyDbTaskQueueTable.createDate.desc())\
+        .all()
+
+
+def _find_active_dark_task(owner=None, camera_id=None, tasks=None):
+    if tasks is None:
+        tasks = _dark_task_candidates()
+    for task in tasks:
+        task_data = task.data or {}
+        if task_data.get('action') != 'dark_automation':
+            continue
+        if not dark_automation.task_requires_progress(task_data):
+            continue
+        if owner is not None and task_data.get('owner') != owner:
+            continue
+        if camera_id is not None and int(task_data.get('camera_id', -1)) != int(camera_id):
+            continue
+        return task
+    return None
+
+
+def _dark_capture_controller_available(view):
+    try:
+        watchdog = view._miscDb.getState('WATCHDOG')
+    except NoResultFound:
+        return False
+    try:
+        status = view._miscDb.getState('STATUS')
+    except NoResultFound:
+        status = None
+    return dark_automation.capture_controller_available(watchdog, status=status)
+
+
+def _dark_active_config_id(view):
+    try:
+        return int(view._miscDb.getState('CONFIG_ID'))
+    except (NoResultFound, TypeError, ValueError):
+        return None
+
+
+def _dark_config_requires_reload(view):
+    if not _dark_capture_controller_available(view):
+        return False
+    active_config_id = _dark_active_config_id(view)
+    if active_config_id is None:
+        return True
+    return not dark_automation.configurations_match(
+        active_config_id,
+        view.indi_allsky_config_id,
+    )
+
+
+def _dark_task_status(task):
+    """Describe a task, including a cancellation its runner has not seen yet."""
+    return dark_automation.task_public_status(
+        task,
+        cancel_requested=dark_automation.task_cancel_requested(
+            db,
+            IndiAllSkyDbStateTable,
+            task,
+        ),
+    )
+
+
+def _withdraw_simultaneous_dark_task(task):
+    """Withdraw a new task if another request queued one at the same moment."""
+    db.session.expire_all()
+    earlier_task = _find_active_dark_task(
+        tasks=[other for other in _dark_task_candidates() if other.id < task.id],
+    )
+    if earlier_task is None:
+        return None
+    if not dark_automation.claim_task(
+            db,
+            IndiAllSkyDbTaskQueueTable,
+            task.id,
+            TaskQueueState.MANUAL,
+            TaskQueueState.EXPIRED,
+    ):
+        return None  # the controller has already decided about it
+    task.data = {
+        **task.data,
+        'status': 'cancelled',
+        'capture_restored': True,
+        'completed_utc': datetime.now(timezone.utc).isoformat(),
+    }
+    db.session.commit()
+    return earlier_task
+
+
+def _dark_library_table_summary(rows):
+    return {
+        'total': len(rows),
+        'active': sum(1 for row in rows if row['active']),
+        'inactive': sum(1 for row in rows if not row['active']),
+        'unpaired': sum(1 for row in rows if row['partner_id'] is None),
+        'compatible': sum(1 for row in rows if row['configuration_compatible'] is True),
+        'missing_files': sum(1 for row in rows if not row['exists']),
+    }
+
+
+def _prepare_dark_capture_service(view, operation='capture'):
+    """Start a native service when possible or return durable queue guidance."""
+    if _dark_capture_controller_available(view):
+        return None
+
+    try:
+        active_state, _unit_state = view.getSystemdUnitStatus(
+            app.config['ALLSKY_SERVICE_NAME']
+        )
+        if active_state in ('inactive', 'failed'):
+            view.startSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
+            return None
+        if active_state == 'activating':
+            return None
+    except dbus.exceptions.DBusException as error:
+        app.logger.warning('Unable to start capture service for dark-library task: %s', error)
+
+    if operation == 'flush':
+        return (
+            'Library deletion is queued, but the capture service is not responding. '
+            'Start it within 30 minutes.'
+        )
+    return (
+        'The plan is queued, but the capture service is not responding. Start it within '
+        '30 minutes or the camera-cover confirmation will expire.'
+    )
+
+
 class DarkFramesView(TemplateView):
     page_title = 'Dark Frames'
     decorators = [login_required]
@@ -921,88 +1562,873 @@ class DarkFramesView(TemplateView):
             .join(IndiAllSkyDbCameraTable)\
             .filter(IndiAllSkyDbCameraTable.id == self.camera.id)\
             .order_by(
-                IndiAllSkyDbCameraTable.id.desc(),
-                IndiAllSkyDbDarkFrameTable.gain.asc(),
-                IndiAllSkyDbDarkFrameTable.exposure.asc(),
-            )
+                IndiAllSkyDbDarkFrameTable.createDate.desc(),
+                IndiAllSkyDbDarkFrameTable.id.desc(),
+            )\
+            .all()
 
         bpm_list = IndiAllSkyDbBadPixelMapTable.query\
             .join(IndiAllSkyDbCameraTable)\
             .filter(IndiAllSkyDbCameraTable.id == self.camera.id)\
             .order_by(
-                IndiAllSkyDbCameraTable.id.desc(),
-                IndiAllSkyDbBadPixelMapTable.gain.asc(),
-                IndiAllSkyDbBadPixelMapTable.exposure.asc(),
+                IndiAllSkyDbBadPixelMapTable.createDate.desc(),
+                IndiAllSkyDbBadPixelMapTable.id.desc(),
+            )\
+            .all()
+
+        try:
+            temperature_preferences = camera_temperature_preferences(self.camera)
+        except (TypeError, ValueError):
+            temperature_preferences = {
+                'temperature_range': DEFAULT_TEMPERATURE_RANGE,
+                'temperature_step': DEFAULT_TEMPERATURE_RANGE,
+                'range_source': 'legacy_default',
+            }
+        temperature_range = temperature_preferences['temperature_range']
+        partner_index = dark_automation.build_library_partner_index(
+            darkframe_list,
+            bpm_list,
+        )
+
+        info_by_type = {'dark': {}, 'bpm': {}}
+        inventory_index = {}
+        # Reuse these filesystem results when the maintenance catalog is built below.
+        library_frame_sizes = {}
+        for frame_type, frames in (('dark', darkframe_list), ('bpm', bpm_list)):
+            for frame in frames:
+                file_path = frame.getFilesystemPath()
+
+                try:
+                    file_stat = file_path.stat()
+                    file_exists = stat.S_ISREG(file_stat.st_mode)
+                    file_size = file_stat.st_size if file_exists else 0
+                except OSError:
+                    file_size = 0
+                    file_exists = False
+
+                frame_data = frame.data or {}
+                frame_key = (frame_type, int(frame.id))
+                library_frame_sizes[frame_key] = file_size
+                inventory_index[frame_key] = _dark_inventory_frame(frame_type, frame, file_exists)
+                info_by_type[frame_type][int(frame.id)] = {
+                    'id' : frame.id,
+                    'createDate'   : frame.createDate,
+                    'active'       : frame.active,
+                    'eligibility_reason_label': dark_automation.library_entry_eligibility(frame)['reason_label'],
+                    'bitdepth'     : frame.bitdepth,
+                    'gain'         : frame.gain,
+                    'exposure'     : frame.exposure,
+                    'binmode'      : frame.binmode,
+                    'width'        : frame.width,
+                    'height'       : frame.height,
+                    'temp'         : frame.temp,
+                    'adu'          : frame.adu,
+                    'url'          : frame.getUrl(),
+                    'hot_pixels'   : frame_data.get('hot_pixels', -1),
+                    'method'       : frame_data.get('method', ''),
+                    'size_mb'      : file_size / 1024 / 1024,
+                    'exists'       : file_exists,
+                    'temperature_min': None if frame.temp is None else float(frame.temp) - temperature_range,
+                    'temperature_max': None if frame.temp is None else float(frame.temp) + temperature_range,
+                    'configuration_compatible': None,
+                }
+
+        d_info_list = list(info_by_type['dark'].values())
+        b_info_list = list(info_by_type['bpm'].values())
+        dark_inventory = list(inventory_index.values())
+        for frame_type, rows in (('dark', d_info_list), ('bpm', b_info_list)):
+            for row in rows:
+                pairing = partner_index.get((frame_type, int(row['id'])), {})
+                partner_type = pairing.get(
+                    'partner_type',
+                    'bpm' if frame_type == 'dark' else 'dark',
+                )
+                partner_rows = [
+                    info_by_type[partner_type][partner_id]
+                    for partner_id in pairing.get('partner_ids', ())
+                    if partner_id in info_by_type[partner_type]
+                ]
+                partner_rows.sort(key=lambda partner: (
+                    not partner['active'],
+                    not partner['exists'],
+                    -int(partner['id']),
+                ))
+                partner = partner_rows[0] if partner_rows else None
+                row['partner_id'] = partner['id'] if partner is not None else None
+                row['partner_active'] = (
+                    bool(partner['active']) if partner is not None else False
+                )
+                row['partner_exists'] = (
+                    bool(partner['exists']) if partner is not None else False
+                )
+
+
+        try:
+            camera_capabilities = CameraCapabilities.from_camera(self.camera)
+            capture_state = build_effective_capture_state(
+                self.indi_allsky_config,
+                camera_capabilities,
+            )
+            dark_plan = build_dark_plan(
+                capture_state,
+                camera_capabilities,
+                self.camera.id,
+                quality='balanced',
+                temperature_range=temperature_preferences['temperature_range'],
             )
 
+            temperature_reading = _dark_temperature_reading(
+                self.camera.id,
+                self.indi_allsky_config,
+            )
+            current_temperature = (
+                temperature_reading.value if temperature_reading is not None else None
+            )
 
-        d_info_list = list()
-        for d in darkframe_list:
-            file_path = d.getFilesystemPath()
-
-            try:
-                file_size = file_path.stat().st_size
-            except FileNotFoundError:
-                file_size = 0
-
-            d_info = {
-                'id' : d.id,
-                'camera_name'  : d.camera.name,
-                'createDate'   : d.createDate,
-                'active'       : d.active,
-                'bitdepth'     : d.bitdepth,
-                'gain'         : d.gain,
-                'exposure'     : d.exposure,
-                'binmode'      : d.binmode,
-                'width'        : d.width,
-                'height'       : d.height,
-                'temp'         : d.temp,
-                'adu'          : d.adu,
-                'filename'     : d.filename,
-                'url'          : d.getUrl(),
-                'hot_pixels'   : d.data.get('hot_pixels', -1),
-                'method'       : d.data.get('method', ''),
-                'size_mb'      : file_size / 1024 / 1024,
+            dark_coverage = analyze_dark_plan(
+                dark_plan,
+                dark_inventory,
+                temperature=current_temperature,
+            )
+            dark_analysis = analysis_context(
+                capture_state,
+                camera_capabilities,
+                dark_coverage,
+            )
+            dark_analysis['temperature_reading'] = (
+                temperature_reading.to_dict() if temperature_reading is not None else None
+            )
+            dark_analysis['temperature_series_available'] = _dark_temperature_series_available(
+                self.camera.id, self.indi_allsky_config, temperature_reading,
+            )
+            initial_strategy = (
+                dark_coverage.suggested_action
+                if dark_coverage.suggested_action in ('complete', 'rebuild')
+                else 'complete'
+            )
+            dark_execution_preview = dark_automation.execution_preview(
+                dark_coverage,
+                initial_strategy,
+                temperature_delta=temperature_preferences['temperature_step'],
+                temperature_target=_dark_default_temperature_target(
+                    self.indi_allsky_config,
+                ),
+            )
+            # The shortest dark is one second, also for a shorter maximum exposure.
+            dark_execution_preview['exposure_max'] = max(
+                1.0,
+                dark_execution_preview['exposure_max'],
+            )
+            dark_execution_preview['analysis'] = dark_analysis
+            dark_execution_preview['temperature_range_source'] = temperature_preferences[
+                'range_source'
+            ]
+            dark_execution_preview['recommended_method'] = dark_automation.recommended_stacking_method(
+                self.indi_allsky_config,
+                dark_execution_preview['groups'],
+            )
+            for frame_key, inventory_frame in inventory_index.items():
+                info_by_type[frame_key[0]][frame_key[1]][
+                    'configuration_compatible'
+                ] = frame_matches_plan_profile(dark_plan, inventory_frame)
+        except (TypeError, ValueError, KeyError) as e:
+            app.logger.error('Unable to analyse dark library: %s', str(e))
+            dark_analysis = {
+                'available': False,
+                'error': str(e),
+                'warnings': [],
+            }
+            dark_execution_preview = {
+                'strategy': 'complete',
+                'groups': [],
+                'target_count': 0,
+                'frame_count': 10,
+                'exposure_delay': 0.0,
+                'estimated_time': '0h 00m 00s',
+                'estimated_library_storage': '0 B',
+                'exposure_max': 1.0,
+                'exposure_step': 5.0,
+                'capture_order': 'long_first',
+                'temperature_policy': 'recommended',
+                'temperature_range': DEFAULT_TEMPERATURE_RANGE,
+                'temperature_range_source': 'legacy_default',
+                'capture_mode': dark_automation.CAPTURE_MODE_SINGLE,
+                'temperature_delta': DEFAULT_TEMPERATURE_RANGE,
+                'temperature_target': _dark_default_temperature_target(
+                    self.indi_allsky_config,
+                ),
+                'temperature_set_count': None,
+                'config_signature': '',
+                'quality': 'balanced',
+                'recommended_method': 'sigmaclip',
             }
 
-            d_info_list.append(d_info)
 
-
-        b_info_list = list()
-        for b in bpm_list:
-            file_path = d.getFilesystemPath()
-
-            try:
-                file_size = file_path.stat().st_size
-            except FileNotFoundError:
-                file_size = 0
-
-            b_info = {
-                'id' : b.id,
-                'camera_name'  : b.camera.name,
-                'createDate'   : b.createDate,
-                'active'       : b.active,
-                'bitdepth'     : b.bitdepth,
-                'gain'         : b.gain,
-                'exposure'     : b.exposure,
-                'binmode'      : b.binmode,
-                'width'        : d.width,
-                'height'       : d.height,
-                'temp'         : b.temp,
-                'adu'          : b.adu,
-                'filename'     : b.filename,
-                'url'          : b.getUrl(),
-                'hot_pixels'   : d.data.get('hot_pixels', -1),
-                'size_mb'      : file_size / 1024 / 1024,
-            }
-
-            b_info_list.append(b_info)
+        stored_dark_frames = tuple(
+            frame for frame in dark_inventory if frame.frame_type == 'dark'
+        )
+        stored_bpm_frames = tuple(
+            frame for frame in dark_inventory if frame.frame_type == 'bpm'
+        )
+        dark_analysis.update({
+            'stored_dark_count': len(stored_dark_frames),
+            'stored_bpm_count': len(stored_bpm_frames),
+            'usable_dark_count': sum(
+                1 for frame in stored_dark_frames if frame.active and frame.exists
+            ),
+            'usable_bpm_count': sum(
+                1 for frame in stored_bpm_frames if frame.active and frame.exists
+            ),
+        })
 
 
         context['darkframe_list'] = d_info_list
         context['bpm_list'] = b_info_list
+        context['darkframe_summary'] = _dark_library_table_summary(d_info_list)
+        context['bpm_summary'] = _dark_library_table_summary(b_info_list)
+        context['dark_analysis'] = dark_analysis
+        context['dark_execution_preview'] = dark_execution_preview
+        dark_config_can_save = _can_save_standard_configuration()
+        dark_automation_authorized = bool(
+            dark_config_can_save
+            and getattr(self.camera, 'local', False)
+            and dark_analysis.get('available', False)
+        )
+        context['dark_config_requires_reload'] = bool(
+            dark_automation_authorized and _dark_config_requires_reload(self)
+        )
+        context['dark_automation_can_review'] = dark_automation_authorized
+        context['dark_automation_can_run'] = bool(
+            dark_automation_authorized and not context['dark_config_requires_reload']
+        )
+        dark_task_candidates = _dark_task_candidates()
+        active_task = _find_active_dark_task(
+            owner=_dark_automation_owner(),
+            camera_id=self.camera.id,
+            tasks=dark_task_candidates,
+        )
+        context['dark_automation_task_id'] = active_task.id if active_task else None
+        dark_library_catalog = dark_automation.build_library_catalog(
+            IndiAllSkyDbCameraTable.query.all(),
+            IndiAllSkyDbDarkFrameTable.query.all(),
+            IndiAllSkyDbBadPixelMapTable.query.all(),
+            current_camera_id=self.camera.id,
+            frame_sizes=library_frame_sizes,
+        )
+        maintenance_task = _find_active_dark_task(tasks=dark_task_candidates)
+        context['dark_library_catalog'] = dark_library_catalog
+        context['dark_library_task_active'] = maintenance_task is not None
+        context['dark_library_can_manage'] = bool(
+            dark_config_can_save
+            and dark_library_catalog['entry_count'] > 0
+        )
 
         return context
+
+
+class AjaxDarkAutomationPlanView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self):
+        request_data = _dark_request_data()
+        try:
+            camera_id = int(request_data.get('camera_id'))
+            frame_count = int(request_data.get('frame_count', 10))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Select a valid camera and source-frame count.'}), 400
+
+        self.cameraSetup(camera_id=camera_id)
+        if not getattr(self.camera, 'local', False):
+            return jsonify({'error': 'Dark capture is only available for a local camera.'}), 400
+
+        strategy = str(request_data.get('strategy') or 'complete')
+        try:
+            temperature_preferences, options, temperature_reading, capabilities, capture_state, coverage = (
+                _dark_requested_analysis(self, request_data)
+            )
+            preview = dark_automation.execution_preview(
+                coverage,
+                strategy,
+                frame_count=frame_count,
+                exposure_delay=options['exposure_delay'],
+                capture_order=options['capture_order'],
+                temperature_policy=options['temperature_policy'],
+                capture_mode=options['capture_mode'],
+                temperature_delta=options['temperature_delta'],
+                temperature_target=options['temperature_target'],
+            )
+            preview['recommended_method'] = dark_automation.recommended_stacking_method(
+                self.indi_allsky_config,
+                preview['groups'],
+            )
+        except (dark_automation.DarkAutomationError, KeyError, TypeError, ValueError) as error:
+            return jsonify({'error': str(error)}), 400
+
+        preview['analysis'] = analysis_context(
+            capture_state,
+            capabilities,
+            coverage,
+        )
+        preview['temperature_range_source'] = (
+            temperature_preferences['range_source']
+            if options['temperature_range'] == temperature_preferences['temperature_range']
+            else 'advanced_override'
+        )
+        preview['analysis']['temperature_reading'] = (
+            temperature_reading.to_dict() if temperature_reading is not None else None
+        )
+        preview['analysis']['temperature_series_available'] = _dark_temperature_series_available(
+            self.camera.id, self.indi_allsky_config, temperature_reading,
+        )
+        return jsonify(preview)
+
+
+class AjaxDarkAutomationStartView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self):
+        if not _can_save_standard_configuration():
+            return jsonify({'error': 'Administrator access is required to start dark capture.'}), 403
+
+        request_data = _dark_request_data()
+        if request_data.get('camera_covered') is not True:
+            return jsonify({'error': 'Confirm that the camera is fully covered before starting.'}), 400
+
+        try:
+            camera_id = int(request_data.get('camera_id'))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'Select a valid camera.'}), 400
+        self.cameraSetup(camera_id=camera_id)
+        if not getattr(self.camera, 'local', False):
+            return jsonify({'error': 'Dark capture is only available for a local camera.'}), 400
+
+        try:
+            _preferences, _options, _reading, capabilities, capture_state, coverage = (
+                _dark_requested_analysis(self, request_data)
+            )
+            execution = dark_automation.normalize_execution_request(
+                coverage,
+                capabilities,
+                capture_state,
+                request_data,
+            )
+            dark_automation.validate_execution_profiles(self.indi_allsky_config, execution)
+        except (dark_automation.DarkAutomationError, KeyError, TypeError, ValueError) as error:
+            return jsonify({'error': str(error)}), 400
+
+        active_task = _find_active_dark_task()
+        if active_task is not None:
+            return jsonify({
+                'error': 'Another dark capture is already queued or running.',
+                'task_id': active_task.id,
+            }), 409
+
+        if _dark_config_requires_reload(self):
+            return jsonify({
+                'error': (
+                    'The saved configuration used for this plan is not active in the '
+                    'indi-allsky service. Reload indi-allsky, then review the updated plan; '
+                    'no dark frames were taken.'
+                ),
+                'review_required': True,
+            }), 409
+
+        service_start_warning = _prepare_dark_capture_service(self)
+        now_text = datetime.now(timezone.utc).isoformat()
+        task_data = {
+            'action': 'dark_automation',
+            'owner': _dark_automation_owner(),
+            'camera_id': self.camera.id,
+            'camera_uuid': str(getattr(self.camera, 'uuid', '') or ''),
+            'config_id': int(self.indi_allsky_config_id),
+            'capability_signature': capabilities.signature,
+            'generation_id': str(uuid.uuid4()),
+            'status': 'queued',
+            'cancel_requested': False,
+            'created_utc': now_text,
+            'quality': execution['quality'],
+            'strategy': execution['strategy'],
+            'method': execution['method'],
+            'frame_count': execution['frame_count'],
+            'exposure_delay': execution['exposure_delay'],
+            'config_signature': execution['config_signature'],
+            'plan_signature': execution['plan_signature'],
+            'groups': execution['groups'],
+            'target_count': execution['target_count'],
+            'estimated_seconds': execution['estimated_seconds'],
+            'exposure_max': execution['exposure_max'],
+            'exposure_step': execution['exposure_step'],
+            'capture_order': execution['capture_order'],
+            'temperature_policy': execution['temperature_policy'],
+            'temperature_range': execution['temperature_range'],
+            'capture_mode': execution['capture_mode'],
+            'temperature_delta': execution['temperature_delta'],
+            'temperature_target': execution['temperature_target'],
+            'temperature_set_count': execution['temperature_set_count'],
+            'camera_covered_confirmed_utc': now_text,
+            'capture_restored': False,
+            'error': None,
+            'progress': {
+                'phase': 'queued',
+                'message': service_start_warning or 'Waiting for the capture controller.',
+                'completed_master_sets': 0,
+                'total_master_sets': execution['target_count'],
+                'heartbeat_utc': now_text,
+            },
+        }
+        task = IndiAllSkyDbTaskQueueTable(
+            queue=TaskQueueQueue.MAIN,
+            state=TaskQueueState.MANUAL,
+            priority=10,
+            data=task_data,
+        )
+        update_camera_temperature_preferences(
+            self.camera,
+            execution['temperature_range'],
+            execution['temperature_delta'],
+        )
+        db.session.add(task)
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            app.logger.exception('Unable to queue dark-library acquisition')
+            return jsonify({
+                'error': 'Dark capture could not be queued. Wait a moment and try again.',
+            }), 500
+
+        earlier_task = _withdraw_simultaneous_dark_task(task)
+        if earlier_task is not None:
+            return jsonify({
+                'error': 'Another dark capture is already queued or running.',
+                'task_id': earlier_task.id,
+            }), 409
+
+        response = _dark_task_status(task)
+        return jsonify(response)
+
+
+def _dark_resolve_request_batches(request_data, selector):
+    """Resolve the selected records of one or more camera libraries."""
+    requested_batches = request_data.get('selections')
+    if not isinstance(requested_batches, list) or not requested_batches:
+        raise dark_automation.DarkAutomationError('Select at least one library item.')
+    if len(requested_batches) > 128:
+        raise dark_automation.DarkAutomationError('Too many camera libraries were selected.')
+
+    batches = []
+    seen_camera_ids = set()
+    for requested in requested_batches:
+        if not isinstance(requested, dict):
+            raise dark_automation.DarkAutomationError('The library selection is invalid.')
+        try:
+            camera_id = int(requested.get('camera_id'))
+        except (TypeError, ValueError):
+            raise dark_automation.DarkAutomationError('Select a valid camera.')
+        if camera_id in seen_camera_ids:
+            raise dark_automation.DarkAutomationError(
+                'Each camera may appear only once in a combined selection.'
+            )
+        seen_camera_ids.add(camera_id)
+        camera = IndiAllSkyDbCameraTable.query.filter(
+            IndiAllSkyDbCameraTable.id == camera_id,
+        ).first()
+        if camera is None:
+            raise dark_automation.DarkAutomationError(
+                'A selected camera is no longer available.'
+            )
+        resolved = selector(
+            (IndiAllSkyDbDarkFrameTable, IndiAllSkyDbBadPixelMapTable),
+            camera_id,
+            requested.get('selection'),
+        )
+        if resolved['dark_frames'] + resolved['bad_pixel_maps'] < 1:
+            raise dark_automation.DarkAutomationError(
+                'The selected dark frames or bad-pixel maps are no longer available.'
+            )
+        batches.append({
+            'camera': camera,
+            'camera_id': camera_id,
+            'selection': resolved['selection'],
+            'signature': resolved['signature'],
+            'resolved': resolved,
+        })
+    return batches
+
+
+def _dark_public_selection_batches(batches):
+    return [
+        {
+            'camera_id': batch['camera_id'],
+            'selection': batch['selection'],
+            'selection_signature': batch['signature'],
+        }
+        for batch in batches
+    ]
+
+
+def _dark_coverage_impact(batches, request_data, evaluate):
+    """Describe what a selection changes for the camera shown on the page."""
+    page_batch = next(
+        (
+            batch for batch in batches
+            if str(batch['camera_id']) == str(request_data.get('page_camera_id'))
+        ),
+        None,
+    )
+    if page_batch is None:
+        return {
+            'level': 'other_camera',
+            'message': (
+                'Only other camera libraries are selected. Current-camera coverage '
+                'is unaffected.'
+            ),
+        }
+    try:
+        impact = evaluate(page_batch)
+    except (KeyError, TypeError, ValueError) as error:
+        app.logger.warning('Unable to preview the effect on dark-library coverage: %s', error)
+        impact = {
+            'level': 'unknown',
+            'message': 'The effect on coverage could not be checked. Review the selection.',
+        }
+    other_camera_count = len(batches) - 1
+    if other_camera_count:
+        impact['message'] += ' {0:d} other camera librar{1:s} also included.'.format(
+            other_camera_count,
+            'y is' if other_camera_count == 1 else 'ies are',
+        )
+    return impact
+
+
+def _dark_combined_selection_signature(batches):
+    return dark_automation.library_selection_batches_signature([
+        {
+            'camera_id': batch['camera_id'],
+            'signature': batch['signature'],
+        }
+        for batch in batches
+    ])
+
+
+class AjaxDarkLibraryFlushView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self):
+        if not _can_save_standard_configuration():
+            return jsonify({'error': 'Administrator access is required to delete a dark library.'}), 403
+
+        request_data = _dark_request_data()
+        try:
+            batches = _dark_resolve_request_batches(
+                request_data,
+                dark_automation.select_camera_library_entries,
+            )
+        except dark_automation.DarkAutomationError as error:
+            return jsonify({'error': str(error)}), 400
+        primary = batches[0]
+        self.cameraSetup(camera_id=primary['camera_id'])
+        dark_frames = sum(batch['resolved']['dark_frames'] for batch in batches)
+        bad_pixel_maps = sum(
+            batch['resolved']['bad_pixel_maps'] for batch in batches
+        )
+        entry_count = dark_frames + bad_pixel_maps
+        size_bytes = sum(batch['resolved']['size_bytes'] for batch in batches)
+        public_batches = _dark_public_selection_batches(batches)
+        combined_signature = _dark_combined_selection_signature(batches)
+
+        removal_label = str(request_data.get('label') or 'selected library records').strip()
+        removal_label = removal_label[:160] or 'selected library records'
+        if str(request_data.get('mode') or 'remove') == 'preview':
+            coverage_impact = _dark_coverage_impact(batches, request_data, lambda batch: (
+                _dark_library_removal_coverage(
+                    batch['camera'], self.indi_allsky_config, batch['selection'],
+                )
+            ))
+            return jsonify({
+                'label': removal_label,
+                'dark_frames': dark_frames,
+                'bad_pixel_maps': bad_pixel_maps,
+                'size': dark_automation.format_bytes(size_bytes),
+                'selections': public_batches,
+                'selection_signature': combined_signature,
+                'coverage_impact': coverage_impact,
+            })
+
+        preview_signature = str(request_data.get('selection_signature') or '')
+        if preview_signature != combined_signature:
+            return jsonify({
+                'error': (
+                    'The selected library records changed after review. Preview the '
+                    'deletion again before confirming.'
+                ),
+            }), 409
+        confirmation = str(request_data.get('confirmation') or '')
+        if confirmation != 'DELETE':
+            return jsonify({
+                'error': 'Type DELETE exactly to confirm.',
+            }), 400
+
+        active_task = _find_active_dark_task()
+        if active_task is not None:
+            return jsonify({
+                'error': 'Another dark-library task is already queued or running.',
+                'task_id': active_task.id,
+            }), 409
+
+        service_start_warning = _prepare_dark_capture_service(self, operation='flush')
+        now_text = datetime.now(timezone.utc).isoformat()
+        task_data = {
+            'action': 'dark_automation',
+            'operation': 'flush',
+            'owner': _dark_automation_owner(),
+            'camera_id': primary['camera_id'],
+            'camera_uuid': str(getattr(primary['camera'], 'uuid', '') or ''),
+            'removal_batches': public_batches,
+            'removal_label': removal_label,
+            'removal_entry_count': entry_count,
+            'removal_size_bytes': size_bytes,
+            'status': 'queued',
+            'cancel_requested': False,
+            'created_utc': now_text,
+            'capture_mode': dark_automation.CAPTURE_MODE_SINGLE,
+            'target_count': 0,
+            'estimated_seconds': 0,
+            'capture_restored': False,
+            'error': None,
+            'progress': {
+                'phase': 'queued',
+                'message': service_start_warning or (
+                    'Waiting for the capture controller before deleting {0:s}.'.format(
+                        removal_label,
+                    )
+                ),
+                'completed_master_sets': 0,
+                'total_master_sets': 0,
+                'heartbeat_utc': now_text,
+            },
+        }
+        task = IndiAllSkyDbTaskQueueTable(
+            queue=TaskQueueQueue.MAIN,
+            state=TaskQueueState.MANUAL,
+            priority=10,
+            data=task_data,
+        )
+        db.session.add(task)
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            app.logger.exception('Unable to queue dark-library deletion')
+            return jsonify({
+                'error': 'Library deletion could not be queued. Wait a moment and try again.',
+            }), 500
+
+        earlier_task = _withdraw_simultaneous_dark_task(task)
+        if earlier_task is not None:
+            return jsonify({
+                'error': 'Another dark-library task is already queued or running.',
+                'task_id': earlier_task.id,
+            }), 409
+
+        response = _dark_task_status(task)
+        return jsonify(response)
+
+
+class AjaxDarkLibraryEligibilityView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self):
+        if not _can_save_standard_configuration():
+            return jsonify({
+                'error': 'Administrator access is required to activate or deactivate dark master sets.',
+            }), 403
+
+        request_data = _dark_request_data()
+        active = request_data.get('active')
+        if not isinstance(active, bool):
+            return jsonify({'error': 'Choose whether to activate or deactivate the selected master sets.'}), 400
+
+        if _find_active_dark_task() is not None:
+            return jsonify({
+                'error': 'Wait for the current dark-library task to finish before changing eligibility.',
+            }), 409
+
+        try:
+            batches = _dark_resolve_request_batches(
+                request_data,
+                dark_automation.select_camera_master_sets,
+            )
+        except dark_automation.DarkAutomationError as error:
+            return jsonify({'error': str(error)}), 400
+        primary = batches[0]
+        self.cameraSetup(camera_id=primary['camera_id'])
+        resolved_entries = [
+            frame
+            for batch in batches
+            for frame in batch['resolved']['entries']
+        ]
+        entry_count = len(resolved_entries)
+        public_batches = _dark_public_selection_batches(batches)
+        combined_signature = _dark_combined_selection_signature(batches)
+
+        changing_entries = [
+            frame for frame in resolved_entries
+            if bool(getattr(frame, 'active', False)) != active
+        ]
+        if not changing_entries:
+            return jsonify({
+                'error': (
+                    'The selected master sets are already active.' if active
+                    else 'The selected master sets are already inactive.'
+                ),
+            }), 409
+        if active and any(
+                dark_automation.library_entry_eligibility(frame)['staged']
+                for frame in resolved_entries
+        ):
+            return jsonify({
+                'error': (
+                    'Files being captured cannot be activated manually. '
+                    'Finish the run or delete them first.'
+                ),
+            }), 409
+
+        label = str(request_data.get('label') or 'selected master sets').strip()
+        label = label[:160] or 'selected master sets'
+        mode = str(request_data.get('mode') or 'preview')
+        if mode == 'preview':
+            coverage_impact = _dark_coverage_impact(batches, request_data, lambda batch: (
+                _dark_library_eligibility_coverage(
+                    batch['camera'], self.indi_allsky_config, batch['selection'], active,
+                )
+            ))
+            return jsonify({
+                'label': label,
+                'active': active,
+                'dark_frames': sum(
+                    1 for frame in changing_entries if 'DarkFrame' in type(frame).__name__
+                ),
+                'bad_pixel_maps': sum(
+                    1 for frame in changing_entries if 'BadPixelMap' in type(frame).__name__
+                ),
+                'unchanged_entry_count': entry_count - len(changing_entries),
+                'selections': public_batches,
+                'selection_signature': combined_signature,
+                'coverage_impact': coverage_impact,
+            })
+
+        if mode != 'apply':
+            return jsonify({'error': 'The requested activation action is invalid.'}), 400
+        if str(request_data.get('selection_signature') or '') != combined_signature:
+            return jsonify({
+                'error': (
+                    'The selected master sets changed after preview. Preview the action again.'
+                ),
+            }), 409
+
+        try:
+            dark_automation.update_library_entries_eligibility(
+                resolved_entries,
+                active,
+            )
+            db.session.commit()
+        except dark_automation.DarkAutomationError as error:
+            db.session.rollback()
+            return jsonify({'error': str(error)}), 409
+        except SQLAlchemyError:
+            db.session.rollback()
+            app.logger.exception('Unable to update dark-library eligibility')
+            return jsonify({
+                'error': 'The activation state could not be changed. Try again.',
+            }), 500
+        return jsonify({'success': True})
+
+
+class AjaxDarkAutomationStatusView(BaseView):
+    methods = ['GET']
+    decorators = [login_required]
+
+    def dispatch_request(self, task_id):
+        task = IndiAllSkyDbTaskQueueTable.query.filter_by(id=int(task_id)).first()
+        if task is None or (task.data or {}).get('action') != 'dark_automation':
+            return jsonify({'error': 'This dark-capture run is no longer available.'}), 404
+        task_data = dict(task.data or {})
+        if task_data.get('owner') != _dark_automation_owner():
+            return jsonify({'error': 'This dark-capture run is not available to this user.'}), 403
+
+        if (
+                task_data.get('status') == 'queued'
+                and dark_automation.queued_task_expired(task_data)
+                and dark_automation.claim_task(
+                    db,
+                    IndiAllSkyDbTaskQueueTable,
+                    task.id,
+                    TaskQueueState.MANUAL,
+                    TaskQueueState.FAILED,
+                )
+        ):
+            task_data['status'] = 'failed'
+            task_data['completed_utc'] = datetime.now(timezone.utc).isoformat()
+            task_data['capture_restored'] = True
+            if task_data.get('operation') == 'flush':
+                task_data['error'] = (
+                    'The capture controller did not accept library deletion within 30 minutes. '
+                    'Check that capture is running and try again.'
+                )
+            else:
+                task_data['error'] = (
+                    'The capture controller did not accept the plan within 30 minutes. '
+                    'Check that capture is running, uncover the camera, and start again when ready.'
+                )
+            progress = dict(task_data.get('progress') or {})
+            progress['phase'] = 'failed'
+            progress['message'] = (
+                'Library deletion was not accepted.'
+                if task_data.get('operation') == 'flush'
+                else 'The covered-camera confirmation expired before capture started.'
+            )
+            task_data['progress'] = progress
+            task.data = task_data
+            task.result = 'Dark acquisition queue timeout'
+            db.session.commit()
+
+        return jsonify(_dark_task_status(task))
+
+
+class AjaxDarkAutomationCancelView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self, task_id):
+        if not _can_save_standard_configuration():
+            return jsonify({'error': 'Administrator access is required to cancel dark capture.'}), 403
+
+        task = IndiAllSkyDbTaskQueueTable.query.filter_by(id=int(task_id)).first()
+        if task is None or (task.data or {}).get('action') != 'dark_automation':
+            return jsonify({'error': 'This dark-capture run is no longer available.'}), 404
+        task_data = dict(task.data or {})
+        if task_data.get('owner') != _dark_automation_owner():
+            return jsonify({'error': 'This dark-capture run is not available to this user.'}), 403
+        if task_data.get('status') in dark_automation.TERMINAL_STATUSES:
+            return jsonify(_dark_task_status(task))
+
+        result = dark_automation.request_task_cancel(
+            db,
+            IndiAllSkyDbTaskQueueTable,
+            IndiAllSkyDbStateTable,
+            TaskQueueState,
+            task.id,
+        )
+        if result == dark_automation.CANCEL_RESULT_TOO_LATE:
+            return jsonify({
+                'error': 'The deletion has already started and can no longer be cancelled.',
+            }), 409
+        return jsonify(_dark_task_status(task))
 
 
 class ImageLagView(TemplateView):
@@ -1162,6 +2588,7 @@ class ImageLoopCanvasView(TemplateView):
         context = super(ImageLoopCanvasView, self).get_context()
 
         context['image_loop_view'] = self.image_loop_view
+        context['panorama__enable'] = bool(self.indi_allsky_config.get('FISH2PANO', {}).get('ENABLE', False))
 
         context['timestamp'] = int(request.args.get('timestamp', 0))
 
@@ -1171,6 +2598,32 @@ class ImageLoopCanvasView(TemplateView):
         context['form_history'] = IndiAllskyLoopHistoryForm()
 
         return context
+
+
+def virtualsky_frame_alignment(view, entry):
+    """Expose only the geometry and observer information for this photograph."""
+    model = entry.data.get('star_alignment')
+    if not isinstance(model, dict) or model.get('image_size') != [entry.width, entry.height]:
+        return None
+    model_id = model.get('id')
+    if not isinstance(model_id, str) or re.fullmatch(r'[a-f0-9]{32}', model_id) is None:
+        return None
+    raw = model.get('values')
+    if not isinstance(raw, dict):
+        return None
+    values, error = parseSolverRequestValues(raw)
+    if error or not all(k in values for k in ('LENS_ALTITUDE', 'POINTING_AZIMUTH', 'RADIAL_DISTORTION', 'PRECESSION')):
+        return None
+    values.pop('CALIBRATION_ENABLED', None)
+    result = {'id': model_id, 'values': values, 'image_size': model['image_size']}
+    site = model.get('location')
+    if (isinstance(site, (list, tuple)) and len(site) == 2 and
+            all(type(v) in (int, float) and abs(v) <= bound for v, bound in zip(site, (90, 180)))):
+        result['location'] = view.getCameraPrivacyLatLong(SimpleNamespace(latitude=site[0], longitude=site[1]))
+    offset = entry.data.get('utc_offset')
+    if type(offset) in (int, float) and -86400 < offset < 86400:
+        result['observed_at'] = entry.createDate.replace(tzinfo=timezone(timedelta(seconds=offset))).timestamp()
+    return result
 
 
 class JsonImageLoopView(JsonView):
@@ -1280,16 +2733,17 @@ class JsonImageLoopView(JsonView):
     def getLoopImages(self, camera_id, loop_dt, history_seconds):
         ts_minus_seconds = loop_dt - timedelta(seconds=history_seconds)
 
+        query_filters = [
+            IndiAllSkyDbCameraTable.id == camera_id,
+            self.model.createDate > ts_minus_seconds,
+            self.model.createDate < loop_dt,
+        ]
+        if hasattr(self.model, 'exclude'):
+            query_filters.append(self.model.exclude == sa_false())
+
         latest_images_q = self.model.query\
             .join(self.model.camera)\
-            .filter(
-                and_(
-                    IndiAllSkyDbCameraTable.id == camera_id,
-                    self.model.exclude == sa_false(),
-                    self.model.createDate > ts_minus_seconds,
-                    self.model.createDate < loop_dt,
-                )
-            )
+            .filter(and_(*query_filters))
 
 
         local = True  # default to local assets
@@ -1331,6 +2785,8 @@ class JsonImageLoopView(JsonView):
             }
             if self.include_id:
                 data['id'] = i.id
+            if request.args.get('virtualsky') == '1':
+                data['binmode'] = getattr(i, 'binmode', None)
 
 
             try:
@@ -1493,6 +2949,7 @@ class ImageLoopImgView(TemplateView):
         context = super(ImageLoopImgView, self).get_context()
 
         context['image_loop_view'] = self.image_loop_view
+        context['panorama__enable'] = bool(self.indi_allsky_config.get('FISH2PANO', {}).get('ENABLE', False))
 
         context['timestamp'] = int(request.args.get('timestamp', 0))
 
@@ -1665,8 +3122,8 @@ class JsonRawImageLoopView(JsonImageLoopView):
             'last' : 0,
         }
 
-        # jsqm, camera, device
-        return sqm_data, sqm_data, sqm_data
+        # jsqm, camera sqm mag, camera sqm adu, device sqm mag
+        return sqm_data, sqm_data, sqm_data, sqm_data
 
 
     def getStarsData(self, *args):
@@ -1693,44 +3150,62 @@ class ChartView(TemplateView):
         context['form_history'] = IndiAllskyChartHistoryForm()
 
 
-        if self.camera.data:
-            camera_data = dict(self.camera.data)
-        else:
-            camera_data = dict()
+        context['chart_settings'], context['chart_definitions'] = chart_page_context(
+            self.indi_allsky_config, self.camera.data, is_local=self.camera.local)
 
-
-        custom_chart_1_key = camera_data.get('custom_chart_1_key', 'sensor_user_10')
-        custom_chart_2_key = camera_data.get('custom_chart_2_key', 'sensor_user_11')
-        custom_chart_3_key = camera_data.get('custom_chart_3_key', 'sensor_user_12')
-        custom_chart_4_key = camera_data.get('custom_chart_4_key', 'sensor_user_13')
-        custom_chart_5_key = camera_data.get('custom_chart_5_key', 'sensor_user_14')
-        custom_chart_6_key = camera_data.get('custom_chart_6_key', 'sensor_user_15')
-        custom_chart_7_key = camera_data.get('custom_chart_7_key', 'sensor_user_16')
-        custom_chart_8_key = camera_data.get('custom_chart_8_key', 'sensor_user_17')
-        custom_chart_9_key = camera_data.get('custom_chart_9_key', 'sensor_user_18')
-
-
-        context['label_custom_chart_1'] = camera_data.get(custom_chart_1_key, 'Unset')
-        context['min_custom_chart_1'] = camera_data.get('custom_chart_1_min', 0.0)
-        context['label_custom_chart_2'] = camera_data.get(custom_chart_2_key, 'Unset')
-        context['min_custom_chart_2'] = camera_data.get('custom_chart_2_min', 0.0)
-        context['label_custom_chart_3'] = camera_data.get(custom_chart_3_key, 'Unset')
-        context['min_custom_chart_3'] = camera_data.get('custom_chart_3_min', 0.0)
-        context['label_custom_chart_4'] = camera_data.get(custom_chart_4_key, 'Unset')
-        context['min_custom_chart_4'] = camera_data.get('custom_chart_4_min', 0.0)
-        context['label_custom_chart_5'] = camera_data.get(custom_chart_5_key, 'Unset')
-        context['min_custom_chart_5'] = camera_data.get('custom_chart_5_min', 0.0)
-        context['label_custom_chart_6'] = camera_data.get(custom_chart_6_key, 'Unset')
-        context['min_custom_chart_6'] = camera_data.get('custom_chart_6_min', 0.0)
-        context['label_custom_chart_7'] = camera_data.get(custom_chart_7_key, 'Unset')
-        context['min_custom_chart_7'] = camera_data.get('custom_chart_7_min', 0.0)
-        context['label_custom_chart_8'] = camera_data.get(custom_chart_8_key, 'Unset')
-        context['min_custom_chart_8'] = camera_data.get('custom_chart_8_min', 0.0)
-        context['label_custom_chart_9'] = camera_data.get(custom_chart_9_key, 'Unset')
-        context['min_custom_chart_9'] = camera_data.get('custom_chart_9_min', 0.0)
-
+        context['can_manage_charts'] = app.config['LOGIN_DISABLED'] or (current_user.is_authenticated and current_user.is_admin)
+        if context['can_manage_charts']:
+            editor = chart_editor_context(
+                self.indi_allsky_config, self.camera.data,
+                dict(IndiAllskyConfigForm.CUSTOM_CHART_choices, **IndiAllskyConfigForm.SENSOR_SLOT_choices))
+            context['form_config'] = IndiAllskyChartConfigForm(data={
+                'CHARTS__CONFIG': json.dumps(editor.pop('chart_editor_settings'))})
+            context.update(editor)
 
         return context
+
+
+class AjaxChartConfigView(BaseView):
+    methods = ['POST']
+    decorators = [login_required]
+
+    def dispatch_request(self):
+        if not app.config['LOGIN_DISABLED'] and not current_user.is_admin:
+            return jsonify({'form_global': ['You do not have permission to make configuration changes']}), 403
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({'form_global': ['Invalid chart configuration']}), 400
+        reload_on_save = payload.get('RELOAD_ON_SAVE', False)
+        if not isinstance(reload_on_save, bool):
+            return jsonify({'RELOAD_ON_SAVE': ['Reload on Save must be a boolean']}), 400
+        form_config = IndiAllskyChartConfigForm(data=payload)
+        if not form_config.validate():
+            return jsonify(form_config.errors), 400
+        if not self.indi_allsky_config:
+            return jsonify({'form_global': ['Configuration is unavailable']}), 400
+
+        settings = validate_chart_configuration(json.loads(form_config.CHARTS__CONFIG.data))
+        previous = self.indi_allsky_config.get('CHARTS', {})
+        self.indi_allsky_config['CHARTS'] = settings
+        username = 'system' if app.config['LOGIN_DISABLED'] else current_user.username
+        try:
+            self._indi_allsky_config_obj.save(username, 'Updated chart settings')
+        except ConfigSaveException as error:
+            self.indi_allsky_config['CHARTS'] = previous
+            return jsonify({'form_global': [str(error)]}), 400
+        if reload_on_save:
+            self._miscDb.setState('STATUS', constants.STATUS_RELOADING)
+            task_reload = IndiAllSkyDbTaskQueueTable(
+                queue=TaskQueueQueue.MAIN,
+                state=TaskQueueState.MANUAL,
+                priority=100,
+                data={'action': 'reload'},
+            )
+            db.session.add(task_reload)
+            db.session.commit()
+            return jsonify({'success-message': 'Saved new config. Reloading indi-allsky service.'})
+        return jsonify({'success-message': 'Saved new config.'})
 
 
 class JsonChartView(JsonView):
@@ -1758,11 +3233,13 @@ class JsonChartView(JsonView):
 
         data = {
             'chart_data' : self.getChartData(camera_id, ts_dt, history_seconds),
+            'chart_definitions': chart_definitions(self.indi_allsky_config, self.camera.data, is_local=self.camera.local),
+            'chart_settings': chart_configuration(self.indi_allsky_config, self.camera.data, is_local=self.camera.local),
             'message' : '',
         }
 
 
-        if len(data['chart_data']['jsqm']) == 0:
+        if not any(points for key, points in data['chart_data'].items() if key != 'histogram') and not any(data['chart_data']['histogram'].values()):
             data['message'] = 'No chart data in history range'
 
 
@@ -1770,21 +3247,44 @@ class JsonChartView(JsonView):
 
 
     def getChartData(self, camera_id, ts_dt, history_seconds):
-        import numpy
-
+        from types import SimpleNamespace
         ts_minus_seconds = ts_dt - timedelta(seconds=history_seconds)
+        definitions = chart_definitions(self.indi_allsky_config, self.camera.data, is_local=self.camera.local)
+        selected = request.args.get('series')
+        selected_ids = set(selected.split(',')) if selected is not None else None
+        selected_definitions = [
+            definition for definition in definitions
+            if selected_ids is None or definition['id'] in selected_ids
+        ]
+        builtin_sources = {definition['source'] for definition in BUILTIN_CHARTS}
+        data_sources = tuple(dict.fromkeys(
+            definition['source'] for definition in selected_definitions
+            if definition['source'] not in builtin_sources
+        ))
+        data_columns = [
+            (source, 'chart_data_{0}'.format(index),
+             IndiAllSkyDbImageTable.data[source].as_float().label('chart_data_{0}'.format(index)))
+            for index, source in enumerate(data_sources)
+        ]
 
+        # Defer the JSON blob itself and select only the numeric values needed by
+        # the requested custom series. A 24-hour browser history can span thousands
+        # of frames, so loading and decoding every unrelated metadata key is wasteful.
+        # Select only the scalar values used by the chart renderer. Returning ORM
+        # image objects here allocates and populates every mapped column for every
+        # historical frame, even though the chart path needs only this projection.
         chart_query = IndiAllSkyDbImageTable.query\
-            .add_columns(
+            .with_entities(
                 IndiAllSkyDbImageTable.createDate,
                 IndiAllSkyDbImageTable.sqm.label('jsqm'),
-                func.avg(IndiAllSkyDbImageTable.stars).over(order_by=IndiAllSkyDbImageTable.createDate, rows=(-5, 0)).label('stars_rolling'),
+                func.avg(IndiAllSkyDbImageTable.stars).over(
+                    order_by=IndiAllSkyDbImageTable.createDate, rows=(-5, 0),
+                ).label('stars_rolling'),
                 IndiAllSkyDbImageTable.temp,
                 IndiAllSkyDbImageTable.gain,
                 IndiAllSkyDbImageTable.exposure,
                 IndiAllSkyDbImageTable.detections,
-                #(IndiAllSkyDbImageTable.sqm - func.lag(IndiAllSkyDbImageTable.sqm).over(order_by=IndiAllSkyDbImageTable.createDate)).label('jsqm_diff'),
-                IndiAllSkyDbImageTable.data,
+                *(column for _, _, column in data_columns),
             )\
             .join(IndiAllSkyDbCameraTable)\
             .filter(
@@ -1796,228 +3296,30 @@ class JsonChartView(JsonView):
             )\
             .order_by(IndiAllSkyDbImageTable.createDate.asc())
 
+        readings = []
+        for row in chart_query:
+            readings.append(SimpleNamespace(
+                createDate=row.createDate,
+                jsqm=row.jsqm,
+                stars_rolling=row.stars_rolling,
+                temp=row.temp,
+                gain=row.gain,
+                exposure=row.exposure,
+                detections=row.detections,
+                data={source: getattr(row, label) for source, label, _ in data_columns},
+            ))
 
-        #app.logger.info('Chart SQL: %s', str(chart_query))
+        chart_data = build_chart_data(
+            readings, definitions, self.indi_allsky_config.get('TEMP_DISPLAY'), selected_ids,
+            include_timestamp=request.args.get('image_chart') == '1',
+        )
+        if selected is None:
+            chart_data['jsqm_d'] = []
+        chart_data['histogram'] = {'red': [], 'green': [], 'blue': [], 'gray': []}
+        if request.args.get('histogram', '1') != '1':
+            return chart_data
 
-        chart_data = {
-            'jsqm'   : [],
-            'jsqm_d' : [],
-            'stars' : [],
-            'temp'  : [],
-            'gain'  : [],
-            'exp'   : [],
-            'detection' : [],
-            'custom_1'  : [],
-            'custom_2'  : [],
-            'custom_3'  : [],
-            'custom_4'  : [],
-            'custom_5'  : [],
-            'custom_6'  : [],
-            'custom_7'  : [],
-            'custom_8'  : [],
-            'custom_9'  : [],
-            'histogram' : {
-                'red'   : [],
-                'green' : [],
-                'blue'  : [],
-                'gray'  : [],
-            },
-        }
-
-
-        if self.camera.data:
-            camera_data = dict(self.camera.data)
-        else:
-            camera_data = dict()
-
-
-        custom_chart_1_key = camera_data.get('custom_chart_1_key', 'sensor_user_10')
-        custom_chart_2_key = camera_data.get('custom_chart_2_key', 'sensor_user_11')
-        custom_chart_3_key = camera_data.get('custom_chart_3_key', 'sensor_user_12')
-        custom_chart_4_key = camera_data.get('custom_chart_4_key', 'sensor_user_13')
-        custom_chart_5_key = camera_data.get('custom_chart_5_key', 'sensor_user_14')
-        custom_chart_6_key = camera_data.get('custom_chart_6_key', 'sensor_user_15')
-        custom_chart_7_key = camera_data.get('custom_chart_7_key', 'sensor_user_16')
-        custom_chart_8_key = camera_data.get('custom_chart_8_key', 'sensor_user_17')
-        custom_chart_9_key = camera_data.get('custom_chart_9_key', 'sensor_user_18')
-
-
-        for i in chart_query:
-            x = i.createDate.strftime('%H:%M:%S')
-
-            jsqm_data = {
-                'x' : x,
-                'y' : i.jsqm,
-            }
-            chart_data['jsqm'].append(jsqm_data)
-
-            star_data = {
-                'x' : x,
-                'y' : int(i.stars_rolling),
-            }
-            chart_data['stars'].append(star_data)
-
-
-            if self.indi_allsky_config.get('TEMP_DISPLAY') == 'f':
-                sensortemp = ((i.temp * 9.0) / 5.0) + 32
-            elif self.indi_allsky_config.get('TEMP_DISPLAY') == 'k':
-                sensortemp = i.temp + 273.15
-            else:
-                sensortemp = i.temp
-
-            temp_data = {
-                'x' : x,
-                'y' : sensortemp,
-            }
-            chart_data['temp'].append(temp_data)
-
-            exp_data = {
-                'x' : x,
-                'y' : i.exposure,
-            }
-            chart_data['exp'].append(exp_data)
-
-            gain_data = {
-                'x' : x,
-                'y' : i.gain,
-            }
-            chart_data['gain'].append(gain_data)
-
-            #jsqm_d_data = {
-            #    'x' : x,
-            #    'y' : i.jsqm_diff,
-            #}
-            #chart_data['jsqm_d'].append(jsqm_d_data)
-
-
-            if i.detections > 0:
-                detection = 1
-            else:
-                detection = 0
-
-            detection_data = {
-                'x' : x,
-                'y' : detection,
-            }
-            chart_data['detection'].append(detection_data)
-
-
-            # custom chart 1
-            try:
-                custom_1_y = i.data[custom_chart_1_key]
-            except KeyError:
-                custom_1_y = 0
-
-            custom_1_data = {
-                'x' : x,
-                'y' : custom_1_y,
-            }
-            chart_data['custom_1'].append(custom_1_data)
-
-
-            # custom chart 2
-            try:
-                custom_2_y = i.data[custom_chart_2_key]
-            except KeyError:
-                custom_2_y = 0
-
-            custom_2_data = {
-                'x' : x,
-                'y' : custom_2_y,
-            }
-            chart_data['custom_2'].append(custom_2_data)
-
-
-            # custom chart 3
-            try:
-                custom_3_y = i.data[custom_chart_3_key]
-            except KeyError:
-                custom_3_y = 0
-
-            custom_3_data = {
-                'x' : x,
-                'y' : custom_3_y,
-            }
-            chart_data['custom_3'].append(custom_3_data)
-
-
-            # custom chart 4
-            try:
-                custom_4_y = i.data[custom_chart_4_key]
-            except KeyError:
-                custom_4_y = 0
-
-            custom_4_data = {
-                'x' : x,
-                'y' : custom_4_y,
-            }
-            chart_data['custom_4'].append(custom_4_data)
-
-
-            # custom chart 5
-            try:
-                custom_5_y = i.data[custom_chart_5_key]
-            except KeyError:
-                custom_5_y = 0
-
-            custom_5_data = {
-                'x' : x,
-                'y' : custom_5_y,
-            }
-            chart_data['custom_5'].append(custom_5_data)
-
-
-            # custom chart 6
-            try:
-                custom_6_y = i.data[custom_chart_6_key]
-            except KeyError:
-                custom_6_y = 0
-
-            custom_6_data = {
-                'x' : x,
-                'y' : custom_6_y,
-            }
-            chart_data['custom_6'].append(custom_6_data)
-
-
-            # custom chart 7
-            try:
-                custom_7_y = i.data[custom_chart_7_key]
-            except KeyError:
-                custom_7_y = 0
-
-            custom_7_data = {
-                'x' : x,
-                'y' : custom_7_y,
-            }
-            chart_data['custom_7'].append(custom_7_data)
-
-
-            # custom chart 8
-            try:
-                custom_8_y = i.data[custom_chart_8_key]
-            except KeyError:
-                custom_8_y = 0
-
-            custom_8_data = {
-                'x' : x,
-                'y' : custom_8_y,
-            }
-            chart_data['custom_8'].append(custom_8_data)
-
-
-            # custom chart 9
-            try:
-                custom_9_y = i.data[custom_chart_9_key]
-            except KeyError:
-                custom_9_y = 0
-
-            custom_9_data = {
-                'x' : x,
-                'y' : custom_9_y,
-            }
-            chart_data['custom_9'].append(custom_9_data)
-
+        import numpy
 
         # build last image histogram
         now_minus_seconds = ts_dt - timedelta(seconds=history_seconds)
@@ -2089,65 +3391,6 @@ class JsonChartView(JsonView):
         #app.logger.info('Image read in %0.4f s', image_elapsed_s)
 
 
-        # The detection mask is rotated/flipped/cropped/scaled in _load_detection_mask()
-        # to match post-processed images. The saved image read above is the raw, full-size
-        # frame, so apply the same transform chain here or the mask and image shapes will
-        # not match (numpy.ma.masked_array raises MaskError when IMAGE_CROP_ROI + DETECT_MASK
-        # are both set). Reuses MaskProcessor (plain numpy/cv2 ops, works on 3-channel BGR).
-        from ..maskProcessing import MaskProcessor
-
-        _img_processor = MaskProcessor(
-            self.indi_allsky_config,
-        )
-        _img_processor.binning = latest_image.binmode
-        _img_processor.image = image_data
-
-        if self.indi_allsky_config.get('IMAGE_ROTATE'):
-            _img_processor.rotate_90()
-
-        if self.indi_allsky_config.get('IMAGE_ROTATE_ANGLE'):
-            _img_processor.rotate_angle()
-
-        if self.indi_allsky_config.get('IMAGE_FLIP_V'):
-            _img_processor.flip_v()
-
-        if self.indi_allsky_config.get('IMAGE_FLIP_H'):
-            _img_processor.flip_h()
-
-        if self.indi_allsky_config.get('IMAGE_CROP_ROI'):
-            _img_processor.crop_image()
-
-        if self.indi_allsky_config['IMAGE_SCALE'] and self.indi_allsky_config['IMAGE_SCALE'] != 100:
-            _img_processor.scale_image()
-
-        # _load_detection_mask() applies add_border() (IMAGE_BORDER) as its final
-        # transform. MaskProcessor.add_border() builds a monochrome (2D) canvas and
-        # cannot take a 3-channel colour image, so replicate the same border here
-        # directly on the colour image so mask/image sizes match.
-        import cv2 as _cv2_border
-        _border = self.indi_allsky_config.get('IMAGE_BORDER', {})
-        _b_top = int(_border.get('TOP', 0))
-        _b_left = int(_border.get('LEFT', 0))
-        _b_right = int(_border.get('RIGHT', 0))
-        _b_bottom = int(_border.get('BOTTOM', 0))
-        if _b_top or _b_left or _b_right or _b_bottom:
-            image_data = _cv2_border.copyMakeBorder(
-                _img_processor.image,
-                _b_top, _b_bottom, _b_left, _b_right,
-                _cv2_border.BORDER_CONSTANT,
-                value=(0, 0, 0),
-            )
-            # match the mask path's even-dimension resize
-            _bh, _bw = image_data.shape[:2]
-            _bh_even = _bh - (_bh % 2)
-            _bw_even = _bw - (_bw % 2)
-            if (_bh_even, _bw_even) != (_bh, _bw):
-                image_data = _cv2_border.resize(image_data, (_bw_even, _bh_even), interpolation=_cv2_border.INTER_AREA)
-            _img_processor.image = image_data
-
-        image_data = _img_processor.image
-
-
         image_height, image_width = image_data.shape[:2]
         app.logger.info('Calculating histogram from RoI')
 
@@ -2156,6 +3399,14 @@ class JsonChartView(JsonView):
 
 
         _sqm_mask = self._load_detection_mask(latest_image.binmode)
+
+        if not isinstance(_sqm_mask, type(None)) and _sqm_mask.shape != image_data.shape[:2]:
+            app.logger.error(
+                'Detection mask shape %s does not match image shape %s, ignoring mask',
+                _sqm_mask.shape,
+                image_data.shape[:2],
+            )
+            _sqm_mask = None
 
 
         if isinstance(_sqm_mask, type(None)):
@@ -2253,12 +3504,21 @@ class JsonSensorPanelView(JsonView):
             last_update = None
             last_update_age_s = None
 
-        from ..sensors_mapping import format_named_sensors
-        named_sensors = format_named_sensors(sensor_temp, sensor_user, getattr(self, 'indi_allsky_config', {}))
+        from ..sensors_mapping import format_named_sensors, resolve_temp_unit
+        image_metadata = self.latest_image_entry.data if self.latest_image_entry and self.latest_image_entry.data else {}
+        effective_config = dict(getattr(self, 'indi_allsky_config', {}))
+        if 'temp_display' in image_metadata:
+            effective_config['TEMP_DISPLAY'] = image_metadata['temp_display']
+        if 'pressure_display' in image_metadata:
+            effective_config['PRESSURE_DISPLAY'] = image_metadata['pressure_display']
+        if 'windspeed_display' in image_metadata:
+            effective_config['WINDSPEED_DISPLAY'] = image_metadata['windspeed_display']
+        named_sensors = format_named_sensors(sensor_temp, sensor_user, effective_config)
 
         payload = {
             'last_update': last_update,
             'last_update_age_s': last_update_age_s,
+            'temp_unit': resolve_temp_unit(effective_config),
             'sensor_user': sensor_user,
             'sensor_temp': sensor_temp,
             'sensors': named_sensors,
@@ -2342,7 +3602,7 @@ class SensorPanelView(TemplateView):
 
 class ConfigView(FormView):
     page_title = 'Config'
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
     def get_context(self):
         context = super(ConfigView, self).get_context()
@@ -2367,7 +3627,7 @@ class ConfigView(FormView):
         context['camera_maxBinning'] = self.camera.maxBinning
         context['camera_minExposure'] = self.camera.minExposure
 
-        if self.camera.maxExposure > 120:
+        if self.camera.maxExposure and self.camera.maxExposure > 120:
             context['camera_maxExposure'] = 120
         else:
             context['camera_maxExposure'] = self.camera.maxExposure
@@ -2672,9 +3932,10 @@ class ConfigView(FormView):
             'HEALTHCHECK__DISK_USAGE'        : self.indi_allsky_config.get('HEALTHCHECK', {}).get('DISK_USAGE', 90.0),
             'HEALTHCHECK__SWAP_USAGE'        : self.indi_allsky_config.get('HEALTHCHECK', {}).get('SWAP_USAGE', 90.0),
             'LOCATION_NAME'                  : self.indi_allsky_config.get('LOCATION_NAME', ''),
-            'LOCATION_LATITUDE'              : '{0:+0.3f}'.format(self.indi_allsky_config.get('LOCATION_LATITUDE', 0.0)),
-            'LOCATION_LONGITUDE'             : '{0:+0.3f}'.format(self.indi_allsky_config.get('LOCATION_LONGITUDE', 0.0)),
+            'LOCATION_LATITUDE'              : '{0:0.3f}'.format(self.indi_allsky_config.get('LOCATION_LATITUDE', 0.0)),
+            'LOCATION_LONGITUDE'             : '{0:0.3f}'.format(self.indi_allsky_config.get('LOCATION_LONGITUDE', 0.0)),
             'LOCATION_ELEVATION'             : self.indi_allsky_config.get('LOCATION_ELEVATION', 0),
+            'SMOKE_ENABLE'                   : self.indi_allsky_config.get('SMOKE_ENABLE', True),
             'TIMELAPSE_ENABLE'               : self.indi_allsky_config.get('TIMELAPSE_ENABLE', True),
             'TIMELAPSE_SKIP_FRAMES'          : self.indi_allsky_config.get('TIMELAPSE_SKIP_FRAMES', 4),
             'TIMELAPSE__PRE_PROCESSOR'       : self.indi_allsky_config.get('TIMELAPSE', {}).get('PRE_PROCESSOR', 'standard'),
@@ -2693,8 +3954,8 @@ class ConfigView(FormView):
             'CONTRAST_ENHANCE_16BIT'         : self.indi_allsky_config.get('CONTRAST_ENHANCE_16BIT', False),
             'CLAHE_CLIPLIMIT'                : self.indi_allsky_config.get('CLAHE_CLIPLIMIT', 3.0),
             'CLAHE_GRIDSIZE'                 : self.indi_allsky_config.get('CLAHE_GRIDSIZE', 8),
-            'NIGHT_SUN_ALT_DEG'              : '{0:+0.1f}'.format(self.indi_allsky_config.get('NIGHT_SUN_ALT_DEG', -6.0)),
-            'NIGHT_MOONMODE_ALT_DEG'         : '{0:+0.1f}'.format(self.indi_allsky_config.get('NIGHT_MOONMODE_ALT_DEG', 5.0)),
+            'NIGHT_SUN_ALT_DEG'              : '{0:0.1f}'.format(self.indi_allsky_config.get('NIGHT_SUN_ALT_DEG', -6.0)),
+            'NIGHT_MOONMODE_ALT_DEG'         : '{0:0.1f}'.format(self.indi_allsky_config.get('NIGHT_MOONMODE_ALT_DEG', 5.0)),
             'NIGHT_MOONMODE_PHASE'           : self.indi_allsky_config.get('NIGHT_MOONMODE_PHASE', 50.0),
             'WEB_STATUS_TEMPLATE'            : self.indi_allsky_config.get('WEB_STATUS_TEMPLATE', ''),
             'WEB_EXTRA_TEXT'                 : self.indi_allsky_config.get('WEB_EXTRA_TEXT', ''),
@@ -2729,9 +3990,9 @@ class ConfigView(FormView):
             'REALTIME_KEOGRAM__MAX_ENTRIES'  : self.indi_allsky_config.get('REALTIME_KEOGRAM', {}).get('MAX_ENTRIES', 1000),
             'REALTIME_KEOGRAM__SAVE_INTERVAL': self.indi_allsky_config.get('REALTIME_KEOGRAM', {}).get('SAVE_INTERVAL', 25),
             'REALTIME_KEOGRAM__LABEL'        : self.indi_allsky_config.get('REALTIME_KEOGRAM', {}).get('LABEL', False),
-            'STARTRAILS_SUN_ALT_THOLD'       : '{0:+0.1f}'.format(self.indi_allsky_config.get('STARTRAILS_SUN_ALT_THOLD', -15.0)),
+            'STARTRAILS_SUN_ALT_THOLD'       : '{0:0.1f}'.format(self.indi_allsky_config.get('STARTRAILS_SUN_ALT_THOLD', -15.0)),
             'STARTRAILS_MOONMODE_THOLD'      : self.indi_allsky_config.get('STARTRAILS_MOONMODE_THOLD', True),
-            'STARTRAILS_MOON_ALT_THOLD'      : '{0:+0.1f}'.format(self.indi_allsky_config.get('STARTRAILS_MOON_ALT_THOLD', 91.0)),
+            'STARTRAILS_MOON_ALT_THOLD'      : '{0:0.1f}'.format(self.indi_allsky_config.get('STARTRAILS_MOON_ALT_THOLD', 91.0)),
             'STARTRAILS_MOON_PHASE_THOLD'    : self.indi_allsky_config.get('STARTRAILS_MOON_PHASE_THOLD', 101.0),
             'STARTRAILS_MAX_ADU'             : self.indi_allsky_config.get('STARTRAILS_MAX_ADU', 65),
             'STARTRAILS_MASK_THOLD'          : self.indi_allsky_config.get('STARTRAILS_MASK_THOLD', 255),
@@ -3022,7 +4283,10 @@ class ConfigView(FormView):
             'ALLSKYMAP__CAMERA_NAME'         : self.indi_allsky_config.get('ALLSKYMAP', {}).get('CAMERA_NAME', ''),
             'ALLSKYMAP__CAMERA_OWNER'        : self.indi_allsky_config.get('ALLSKYMAP', {}).get('CAMERA_OWNER', ''),
             'ALLSKYMAP__WEBSITE_URL'         : self.indi_allsky_config.get('ALLSKYMAP', {}).get('WEBSITE_URL', ''),
+            'ALLSKYMAP__MAP_LATITUDE'        : self.indi_allsky_config.get('ALLSKYMAP', {}).get('MAP_LATITUDE', ''),
+            'ALLSKYMAP__MAP_LONGITUDE'       : self.indi_allsky_config.get('ALLSKYMAP', {}).get('MAP_LONGITUDE', ''),
             'ALLSKYMAP__UPLOAD_IMAGE'        : self.indi_allsky_config.get('ALLSKYMAP', {}).get('UPLOAD_IMAGE', True),
+            'ALLSKYMAP__ALLOW_RESEARCH'      : self.indi_allsky_config.get('ALLSKYMAP', {}).get('ALLOW_RESEARCH', True),
             'ALLSKYMAP__INTERVAL'            : self.indi_allsky_config.get('ALLSKYMAP', {}).get('INTERVAL', 10),
             'YOUTUBE__ENABLE'                : self.indi_allsky_config.get('YOUTUBE', {}).get('ENABLE', False),
             'YOUTUBE__SECRETS_FILE'          : self.indi_allsky_config.get('YOUTUBE', {}).get('SECRETS_FILE', ''),
@@ -3075,6 +4339,7 @@ class ConfigView(FormView):
             'TEST_CAMERA__ROTATING_STAR_FACTOR' : self.indi_allsky_config.get('TEST_CAMERA', {}).get('ROTATING_STAR_FACTOR', 1.0),
             'TEST_CAMERA__BUBBLE_COUNT'      : self.indi_allsky_config.get('TEST_CAMERA', {}).get('BUBBLE_COUNT', 1000),
             'VIRTUALSKY__MAGNITUDE'          : self.indi_allsky_config.get('VIRTUALSKY', {}).get('MAGNITUDE', 6.0),
+            'VIRTUALSKY__POINTING_AZIMUTH'   : self.indi_allsky_config.get('VIRTUALSKY', {}).get('POINTING_AZIMUTH', 0.0),
             'VIRTUALSKY__CONSTELLATIONS'     : self.indi_allsky_config.get('VIRTUALSKY', {}).get('CONSTELLATIONS', True),
             'VIRTUALSKY__CONSTELLATIONLABELS': self.indi_allsky_config.get('VIRTUALSKY', {}).get('CONSTELLATIONLABELS', False),
             'VIRTUALSKY__SHOWSTARS'          : self.indi_allsky_config.get('VIRTUALSKY', {}).get('SHOWSTARS', True),
@@ -3086,8 +4351,8 @@ class ConfigView(FormView):
             'VIRTUALSKY__LONGITUDE_OFFSET'   : self.indi_allsky_config.get('VIRTUALSKY', {}).get('LONGITUDE_OFFSET', 0.0),
             'VIRTUALSKY__OFFSET_X'           : self.indi_allsky_config.get('VIRTUALSKY', {}).get('OFFSET_X', 0),
             'VIRTUALSKY__OFFSET_Y'           : self.indi_allsky_config.get('VIRTUALSKY', {}).get('OFFSET_Y', 0),
-            #'VIRTUALSKY__FLIP_NS'            : self.indi_allsky_config.get('VIRTUALSKY', {}).get('FLIP_NS', False),
-            #'VIRTUALSKY__FLIP_EW'            : self.indi_allsky_config.get('VIRTUALSKY', {}).get('FLIP_EW', False),
+            'VIRTUALSKY__FLIP_H'             : self.indi_allsky_config.get('VIRTUALSKY', {}).get('FLIP_H', False),
+            'VIRTUALSKY__FLIP_V'             : self.indi_allsky_config.get('VIRTUALSKY', {}).get('FLIP_V', False),
             'CIRCULAR_DISPLAY__ENABLE'       : self.indi_allsky_config.get('CIRCULAR_DISPLAY', {}).get('ENABLE', False),
             'CIRCULAR_DISPLAY__RESOLUTION'   : str(self.indi_allsky_config.get('CIRCULAR_DISPLAY', {}).get('RESOLUTION', 800)),  # string in form, int in config
             'CIRCULAR_DISPLAY__IMAGE_CIRCLE_DIAMETER' : self.indi_allsky_config.get('CIRCULAR_DISPLAY', {}).get('IMAGE_CIRCLE_DIAMETER', 3500),
@@ -3149,48 +4414,6 @@ class ConfigView(FormView):
             'DEVICE__MQTT_QOS'               : self.indi_allsky_config.get('DEVICE', {}).get('MQTT_QOS', 0),
             'DEVICE__MQTT_TLS'               : self.indi_allsky_config.get('DEVICE', {}).get('MQTT_TLS', True),
             'DEVICE__MQTT_CERT_BYPASS'       : self.indi_allsky_config.get('DEVICE', {}).get('MQTT_CERT_BYPASS', True),
-            'TEMP_SENSOR__A_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_CLASSNAME', ''),
-            'TEMP_SENSOR__A_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_LABEL', 'Sensor A'),
-            'TEMP_SENSOR__A_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_PIN_1', 'D5'),
-            'TEMP_SENSOR__A_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_PIN_2', ''),
-            'TEMP_SENSOR__A_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_I2C_ADDRESS', '0x77'),
-            'TEMP_SENSOR__A_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_USER_VAR_SLOT', 'sensor_user_10'),
-            'TEMP_SENSOR__A_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('A_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
-            'TEMP_SENSOR__B_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_CLASSNAME', ''),
-            'TEMP_SENSOR__B_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_LABEL', 'Sensor B'),
-            'TEMP_SENSOR__B_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_PIN_1', 'D6'),
-            'TEMP_SENSOR__B_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_PIN_2', ''),
-            'TEMP_SENSOR__B_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_I2C_ADDRESS', '0x76'),
-            'TEMP_SENSOR__B_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_USER_VAR_SLOT', 'sensor_user_20'),
-            'TEMP_SENSOR__B_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('B_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
-            'TEMP_SENSOR__C_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_CLASSNAME', ''),
-            'TEMP_SENSOR__C_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_LABEL', 'Sensor C'),
-            'TEMP_SENSOR__C_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_PIN_1', 'D16'),
-            'TEMP_SENSOR__C_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_PIN_2', ''),
-            'TEMP_SENSOR__C_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_I2C_ADDRESS', '0x40'),
-            'TEMP_SENSOR__C_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_USER_VAR_SLOT', 'sensor_user_30'),
-            'TEMP_SENSOR__C_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('C_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
-            'TEMP_SENSOR__D_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_CLASSNAME', ''),
-            'TEMP_SENSOR__D_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_LABEL', 'Sensor D'),
-            'TEMP_SENSOR__D_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_PIN_1', 'D26'),
-            'TEMP_SENSOR__D_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_PIN_2', ''),
-            'TEMP_SENSOR__D_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_I2C_ADDRESS', '0x50'),
-            'TEMP_SENSOR__D_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_USER_VAR_SLOT', 'sensor_user_40'),
-            'TEMP_SENSOR__D_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('D_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
-            'TEMP_SENSOR__E_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_CLASSNAME', ''),
-            'TEMP_SENSOR__E_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_LABEL', 'Sensor E'),
-            'TEMP_SENSOR__E_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_PIN_1', 'D25'),
-            'TEMP_SENSOR__E_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_PIN_2', ''),
-            'TEMP_SENSOR__E_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_I2C_ADDRESS', '0x51'),
-            'TEMP_SENSOR__E_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_USER_VAR_SLOT', 'sensor_user_50'),
-            'TEMP_SENSOR__E_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('E_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
-            'TEMP_SENSOR__F_CLASSNAME'       : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_CLASSNAME', ''),
-            'TEMP_SENSOR__F_LABEL'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_LABEL', 'Sensor F'),
-            'TEMP_SENSOR__F_PIN_1'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_PIN_1', 'D27'),
-            'TEMP_SENSOR__F_PIN_2'           : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_PIN_2', ''),
-            'TEMP_SENSOR__F_I2C_ADDRESS'     : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_I2C_ADDRESS', '0x52'),
-            'TEMP_SENSOR__F_USER_VAR_SLOT'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_USER_VAR_SLOT', 'sensor_user_55'),
-            'TEMP_SENSOR__F_TITLE_TEMPLATE'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('F_TITLE_TEMPLATE', '{name:s} - {label:s} - {probe:s}'),
             'TEMP_SENSOR__FC37_ACTIVE_LOW'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('FC37_ACTIVE_LOW', True),
             'TEMP_SENSOR__OPENWEATHERMAP_APIKEY' : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('OPENWEATHERMAP_APIKEY', ''),
             'TEMP_SENSOR__WUNDERGROUND_APIKEY'   : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('WUNDERGROUND_APIKEY', ''),
@@ -3266,24 +4489,6 @@ class ConfigView(FormView):
             'TEMP_SENSOR__AS3935_NOISE_LEVEL'    : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('AS3935_NOISE_LEVEL', 2),
             'TEMP_SENSOR__AS3935_SPIKE_REJECTION': self.indi_allsky_config.get('TEMP_SENSOR', {}).get('AS3935_SPIKE_REJECTION', 2),
             'TEMP_SENSOR__LUX_MAGNITUDE_OFFSET'  : self.indi_allsky_config.get('TEMP_SENSOR', {}).get('LUX_MAGNITUDE_OFFSET', 26.0),
-            'CHARTS__CUSTOM_SLOT_1'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_1', 'sensor_user_10'),
-            'CHARTS__CUSTOM_SLOT_1_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_1_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_2'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_2', 'sensor_user_11'),
-            'CHARTS__CUSTOM_SLOT_2_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_2_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_3'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_3', 'sensor_user_12'),
-            'CHARTS__CUSTOM_SLOT_3_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_3_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_4'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_4', 'sensor_user_13'),
-            'CHARTS__CUSTOM_SLOT_4_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_4_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_5'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_5', 'sensor_user_14'),
-            'CHARTS__CUSTOM_SLOT_5_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_5_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_6'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_6', 'sensor_user_15'),
-            'CHARTS__CUSTOM_SLOT_6_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_6_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_7'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_7', 'sensor_user_16'),
-            'CHARTS__CUSTOM_SLOT_7_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_7_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_8'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_8', 'sensor_user_14'),
-            'CHARTS__CUSTOM_SLOT_8_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_8_MIN', 0.0),
-            'CHARTS__CUSTOM_SLOT_9'          : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_9', 'sensor_user_15'),
-            'CHARTS__CUSTOM_SLOT_9_MIN'      : self.indi_allsky_config.get('CHARTS', {}).get('CUSTOM_SLOT_9_MIN', 0.0),
             'ADSB__ENABLE'                   : self.indi_allsky_config.get('ADSB', {}).get('ENABLE', False),
             'ADSB__DUMP1090_URL'             : self.indi_allsky_config.get('ADSB', {}).get('DUMP1090_URL', 'https://localhost/skyaware/data/aircraft.json'),
             'ADSB__USERNAME'                 : self.indi_allsky_config.get('ADSB', {}).get('USERNAME', ''),
@@ -3543,6 +4748,7 @@ class ConfigView(FormView):
         admin_network_text = '\n'.join(network_list)
         form_data['ADMIN_NETWORKS_FLASK'] = admin_network_text
 
+        form_data.update(sensor_form_data(self.indi_allsky_config))
         context['form_config'] = IndiAllskyConfigForm(data=form_data)
 
         # --- SHT4x last-regen timestamp (read-only display) ---
@@ -3593,7 +4799,9 @@ class AjaxConfigView(BaseView):
     decorators = [login_required]
 
     def dispatch_request(self):
-        form_config = IndiAllskyConfigForm(data=request.json)
+        form_data = sensor_form_data(self.indi_allsky_config)
+        form_data.update(request.json)
+        form_config = IndiAllskyConfigForm(data=form_data)
 
 
         if not app.config['LOGIN_DISABLED']:
@@ -3797,6 +5005,7 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['LOCATION_LATITUDE']                    = float(round(float(request.json['LOCATION_LATITUDE']), 3))
         self.indi_allsky_config['LOCATION_LONGITUDE']                   = float(round(float(request.json['LOCATION_LONGITUDE']), 3))
         self.indi_allsky_config['LOCATION_ELEVATION']                   = int(request.json['LOCATION_ELEVATION'])
+        self.indi_allsky_config['SMOKE_ENABLE']                         = bool(request.json.get('SMOKE_ENABLE', False))
         self.indi_allsky_config['TIMELAPSE_ENABLE']                     = bool(request.json['TIMELAPSE_ENABLE'])
         self.indi_allsky_config['TIMELAPSE_SKIP_FRAMES']                = int(request.json['TIMELAPSE_SKIP_FRAMES'])
         self.indi_allsky_config['TIMELAPSE']['PRE_PROCESSOR']           = str(request.json['TIMELAPSE__PRE_PROCESSOR'])
@@ -3854,8 +5063,10 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['REALTIME_KEOGRAM']['LABEL']            = bool(request.json['REALTIME_KEOGRAM__LABEL'])
         self.indi_allsky_config['STARTRAILS_SUN_ALT_THOLD']             = float(request.json['STARTRAILS_SUN_ALT_THOLD'])
         self.indi_allsky_config['STARTRAILS_MOONMODE_THOLD']            = bool(request.json['STARTRAILS_MOONMODE_THOLD'])
-        self.indi_allsky_config['STARTRAILS_MOON_ALT_THOLD']            = float(request.json['STARTRAILS_MOON_ALT_THOLD'])
-        self.indi_allsky_config['STARTRAILS_MOON_PHASE_THOLD']          = float(request.json['STARTRAILS_MOON_PHASE_THOLD'])
+        if request.json.get('STARTRAILS_MOON_ALT_THOLD') not in (None, ''):
+            self.indi_allsky_config['STARTRAILS_MOON_ALT_THOLD']        = float(request.json['STARTRAILS_MOON_ALT_THOLD'])
+        if request.json.get('STARTRAILS_MOON_PHASE_THOLD') not in (None, ''):
+            self.indi_allsky_config['STARTRAILS_MOON_PHASE_THOLD']      = float(request.json['STARTRAILS_MOON_PHASE_THOLD'])
         self.indi_allsky_config['STARTRAILS_MAX_ADU']                   = int(request.json['STARTRAILS_MAX_ADU'])
         self.indi_allsky_config['STARTRAILS_MASK_THOLD']                = int(request.json['STARTRAILS_MASK_THOLD'])
         self.indi_allsky_config['STARTRAILS_PIXEL_THOLD']               = float(request.json['STARTRAILS_PIXEL_THOLD'])
@@ -4152,7 +5363,10 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['ALLSKYMAP']['CAMERA_NAME']             = str(request.json['ALLSKYMAP__CAMERA_NAME'])
         self.indi_allsky_config['ALLSKYMAP']['CAMERA_OWNER']            = str(request.json['ALLSKYMAP__CAMERA_OWNER'])
         self.indi_allsky_config['ALLSKYMAP']['WEBSITE_URL']             = str(request.json['ALLSKYMAP__WEBSITE_URL'])
+        self.indi_allsky_config['ALLSKYMAP']['MAP_LATITUDE']            = str(request.json['ALLSKYMAP__MAP_LATITUDE'])
+        self.indi_allsky_config['ALLSKYMAP']['MAP_LONGITUDE']           = str(request.json['ALLSKYMAP__MAP_LONGITUDE'])
         self.indi_allsky_config['ALLSKYMAP']['UPLOAD_IMAGE']            = bool(request.json['ALLSKYMAP__UPLOAD_IMAGE'])
+        self.indi_allsky_config['ALLSKYMAP']['ALLOW_RESEARCH']          = bool(request.json['ALLSKYMAP__ALLOW_RESEARCH'])
         self.indi_allsky_config['ALLSKYMAP']['INTERVAL']                = int(request.json['ALLSKYMAP__INTERVAL'])
         self.indi_allsky_config['YOUTUBE']['ENABLE']                    = bool(request.json['YOUTUBE__ENABLE'])
         self.indi_allsky_config['YOUTUBE']['SECRETS_FILE']              = str(request.json['YOUTUBE__SECRETS_FILE'])
@@ -4215,6 +5429,7 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['TEST_CAMERA']['ROTATING_STAR_FACTOR']  = float(request.json['TEST_CAMERA__ROTATING_STAR_FACTOR'])
         self.indi_allsky_config['TEST_CAMERA']['BUBBLE_COUNT']          = int(request.json['TEST_CAMERA__BUBBLE_COUNT'])
         self.indi_allsky_config['VIRTUALSKY']['MAGNITUDE']              = float(request.json['VIRTUALSKY__MAGNITUDE'])
+        self.indi_allsky_config['VIRTUALSKY']['POINTING_AZIMUTH']       = float(request.json.get('VIRTUALSKY__POINTING_AZIMUTH', self.indi_allsky_config['VIRTUALSKY'].get('POINTING_AZIMUTH', 0.0)))
         self.indi_allsky_config['VIRTUALSKY']['CONSTELLATIONS']         = bool(request.json['VIRTUALSKY__CONSTELLATIONS'])
         self.indi_allsky_config['VIRTUALSKY']['CONSTELLATIONLABELS']    = bool(request.json['VIRTUALSKY__CONSTELLATIONLABELS'])
         self.indi_allsky_config['VIRTUALSKY']['SHOWSTARS']              = bool(request.json['VIRTUALSKY__SHOWSTARS'])
@@ -4226,8 +5441,9 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['VIRTUALSKY']['LONGITUDE_OFFSET']       = float(request.json['VIRTUALSKY__LONGITUDE_OFFSET'])
         self.indi_allsky_config['VIRTUALSKY']['OFFSET_X']               = int(request.json['VIRTUALSKY__OFFSET_X'])
         self.indi_allsky_config['VIRTUALSKY']['OFFSET_Y']               = int(request.json['VIRTUALSKY__OFFSET_Y'])
-        #self.indi_allsky_config['VIRTUALSKY']['FLIP_NS']                = bool(request.json['VIRTUALSKY__FLIP_NS'])
-        #self.indi_allsky_config['VIRTUALSKY']['FLIP_EW']                = bool(request.json['VIRTUALSKY__FLIP_EW'])
+        for key in ('FLIP_H', 'FLIP_V'):
+            if 'VIRTUALSKY__' + key in request.json:
+                self.indi_allsky_config['VIRTUALSKY'][key] = bool(request.json['VIRTUALSKY__' + key])
         self.indi_allsky_config['CIRCULAR_DISPLAY']['ENABLE']           = bool(request.json['CIRCULAR_DISPLAY__ENABLE'])
         self.indi_allsky_config['CIRCULAR_DISPLAY']['RESOLUTION']       = int(request.json['CIRCULAR_DISPLAY__RESOLUTION'])
         self.indi_allsky_config['CIRCULAR_DISPLAY']['IMAGE_CIRCLE_DIAMETER'] = int(request.json['CIRCULAR_DISPLAY__IMAGE_CIRCLE_DIAMETER'])
@@ -4289,48 +5505,11 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['DEVICE']['MQTT_QOS']                   = int(request.json['DEVICE__MQTT_QOS'])
         self.indi_allsky_config['DEVICE']['MQTT_TLS']                   = bool(request.json['DEVICE__MQTT_TLS'])
         self.indi_allsky_config['DEVICE']['MQTT_CERT_BYPASS']           = bool(request.json['DEVICE__MQTT_CERT_BYPASS'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_CLASSNAME']           = str(request.json['TEMP_SENSOR__A_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_LABEL']               = str(request.json['TEMP_SENSOR__A_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_PIN_1']               = str(request.json['TEMP_SENSOR__A_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_PIN_2']               = str(request.json['TEMP_SENSOR__A_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__A_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__A_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['A_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__A_TITLE_TEMPLATE'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_CLASSNAME']           = str(request.json['TEMP_SENSOR__B_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_LABEL']               = str(request.json['TEMP_SENSOR__B_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_PIN_1']               = str(request.json['TEMP_SENSOR__B_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_PIN_2']               = str(request.json['TEMP_SENSOR__B_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__B_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__B_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['B_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__B_TITLE_TEMPLATE'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_CLASSNAME']           = str(request.json['TEMP_SENSOR__C_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_LABEL']               = str(request.json['TEMP_SENSOR__C_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_PIN_1']               = str(request.json['TEMP_SENSOR__C_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_PIN_2']               = str(request.json['TEMP_SENSOR__C_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__C_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__C_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['C_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__C_TITLE_TEMPLATE'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_CLASSNAME']           = str(request.json['TEMP_SENSOR__D_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_LABEL']               = str(request.json['TEMP_SENSOR__D_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_PIN_1']               = str(request.json['TEMP_SENSOR__D_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_PIN_2']               = str(request.json['TEMP_SENSOR__D_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__D_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__D_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['D_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__D_TITLE_TEMPLATE'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_CLASSNAME']           = str(request.json['TEMP_SENSOR__E_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_LABEL']               = str(request.json['TEMP_SENSOR__E_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_PIN_1']               = str(request.json['TEMP_SENSOR__E_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_PIN_2']               = str(request.json['TEMP_SENSOR__E_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__E_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__E_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['E_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__E_TITLE_TEMPLATE'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_CLASSNAME']           = str(request.json['TEMP_SENSOR__F_CLASSNAME'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_LABEL']               = str(request.json['TEMP_SENSOR__F_LABEL'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_PIN_1']               = str(request.json['TEMP_SENSOR__F_PIN_1'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_PIN_2']               = str(request.json['TEMP_SENSOR__F_PIN_2'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_USER_VAR_SLOT']       = str(request.json['TEMP_SENSOR__F_USER_VAR_SLOT'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_I2C_ADDRESS']         = str(request.json['TEMP_SENSOR__F_I2C_ADDRESS'])
-        self.indi_allsky_config['TEMP_SENSOR']['F_TITLE_TEMPLATE']      = str(request.json['TEMP_SENSOR__F_TITLE_TEMPLATE'])
+        for letter in SENSOR_LETTERS:
+            for field in SENSOR_FIELDS:
+                key = letter + '_' + field
+                if 'TEMP_SENSOR__' + key in request.json:
+                    self.indi_allsky_config['TEMP_SENSOR'][key] = str(getattr(form_config, 'TEMP_SENSOR__' + key).data)
         self.indi_allsky_config['TEMP_SENSOR']['FC37_ACTIVE_LOW']       = bool(request.json['TEMP_SENSOR__FC37_ACTIVE_LOW'])
         self.indi_allsky_config['TEMP_SENSOR']['OPENWEATHERMAP_APIKEY'] = str(request.json['TEMP_SENSOR__OPENWEATHERMAP_APIKEY'])
         self.indi_allsky_config['TEMP_SENSOR']['WUNDERGROUND_APIKEY']   = str(request.json['TEMP_SENSOR__WUNDERGROUND_APIKEY'])
@@ -4406,24 +5585,6 @@ class AjaxConfigView(BaseView):
         self.indi_allsky_config['TEMP_SENSOR']['AS3935_NOISE_LEVEL']    = int(request.json['TEMP_SENSOR__AS3935_NOISE_LEVEL'])
         self.indi_allsky_config['TEMP_SENSOR']['AS3935_SPIKE_REJECTION'] = int(request.json['TEMP_SENSOR__AS3935_SPIKE_REJECTION'])
         self.indi_allsky_config['TEMP_SENSOR']['LUX_MAGNITUDE_OFFSET']  = float(request.json['TEMP_SENSOR__LUX_MAGNITUDE_OFFSET'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_1']              = str(request.json['CHARTS__CUSTOM_SLOT_1'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_1_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_1_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_2']              = str(request.json['CHARTS__CUSTOM_SLOT_2'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_2_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_2_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_3']              = str(request.json['CHARTS__CUSTOM_SLOT_3'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_3_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_3_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_4']              = str(request.json['CHARTS__CUSTOM_SLOT_4'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_4_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_4_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_5']              = str(request.json['CHARTS__CUSTOM_SLOT_5'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_5_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_5_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_6']              = str(request.json['CHARTS__CUSTOM_SLOT_6'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_6_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_6_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_7']              = str(request.json['CHARTS__CUSTOM_SLOT_7'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_7_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_7_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_8']              = str(request.json['CHARTS__CUSTOM_SLOT_8'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_8_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_8_MIN'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_9']              = str(request.json['CHARTS__CUSTOM_SLOT_9'])
-        self.indi_allsky_config['CHARTS']['CUSTOM_SLOT_9_MIN']          = float(request.json['CHARTS__CUSTOM_SLOT_9_MIN'])
         self.indi_allsky_config['ADSB']['ENABLE']                       = bool(request.json['ADSB__ENABLE'])
         self.indi_allsky_config['ADSB']['DUMP1090_URL']                 = str(request.json['ADSB__DUMP1090_URL'])
         self.indi_allsky_config['ADSB']['USERNAME']                     = str(request.json['ADSB__USERNAME'])
@@ -4617,6 +5778,19 @@ class AjaxAllskyMapRequestKeyView(BaseView):
         if not api_url:
             api_url = self.indi_allsky_config.get('ALLSKYMAP', {}).get('API_URL', 'https://allsky-map.com')
 
+        import ipaddress
+        import socket
+        from urllib.parse import urlsplit
+        parsed_url = urlsplit(str(api_url))
+        if parsed_url.scheme != 'https' or not parsed_url.hostname:
+            return jsonify({'error': 'Invalid API_URL'}), 400
+        try:
+            for info in socket.getaddrinfo(parsed_url.hostname, None):
+                if not ipaddress.ip_address(info[4][0]).is_global:
+                    return jsonify({'error': 'Invalid API_URL target'}), 400
+        except (OSError, ValueError):
+            return jsonify({'error': 'Unable to resolve API_URL'}), 400
+
         from ..allsky_map import request_allsky_map_api_key
         success, res = request_allsky_map_api_key(api_url, app.logger)
 
@@ -4704,7 +5878,7 @@ class AjaxSetTimeView(BaseView):
 
         app.logger.warning('Disabling NTP time sync')
         manager.SetNTP(False, False)  # disable time sync
-        time.sleep(5.0)  # give enough time for time sync to diable
+        time.sleep(5.0)  # give enough time for time sync to disable
 
         r2 = manager.SetTime(epoch_msec, False, False)
 
@@ -4980,9 +6154,19 @@ class FitsImageViewerView(FormView):
         }
 
 
+        local = True  # default to local assets
+        if self.web_nonlocal_images:
+            if self.web_local_images_admin and self.verify_admin_network():
+                pass
+            else:
+                local = False
+
+
         context['form_fits_viewer'] = IndiAllskyFitsImageViewerPreload(
             data=form_data,
             camera_id=self.camera.id,
+            s3_prefix=self.s3_prefix,
+            local=local,
         )
 
         return context
@@ -5006,9 +6190,19 @@ class AjaxFitsImageViewerView(BaseView):
         self.cameraSetup(camera_id=camera_id)
 
 
+        local = True  # default to local assets
+        if self.web_nonlocal_images:
+            if self.web_local_images_admin and self.verify_admin_network():
+                pass
+            else:
+                local = False
+
+
         form_viewer = IndiAllskyFitsImageViewer(
             data=request.json,
             camera_id=camera_id,
+            s3_prefix=self.s3_prefix,
+            local=local,
         )
 
 
@@ -5151,13 +6345,24 @@ class Fits2JpegView(BaseView):
         self.cameraSetup(camera_id=fits_entry.camera_id)
 
 
-        filename_p = Path(fits_entry.getFilesystemPath())
+        try:
+            filename_p = fits_entry.getLocalOrCachedPath(s3_prefix=self.s3_prefix)
+        except Exception as e:
+            app.logger.error('Error resolving FITS file: %s', str(e))
+            filename_p = None
+
+        if not filename_p or not filename_p.is_file():
+            return 'FITS not found', 404
 
 
         p_config = self.indi_allsky_config.copy()
 
 
-        hdulist = fits.open(filename_p)
+        try:
+            hdulist = fits.open(filename_p)
+        except OSError as e:
+            app.logger.error('Failed to open FITS file %s: %s', filename_p, str(e))
+            return 'Bad FITS file', 500
 
         exposure = float(hdulist[0].header.get('EXPTIME', 0))
         exposure_av = Array(ctypes.c_int32, [int(exposure * 1000000)])
@@ -5172,6 +6377,8 @@ class Fits2JpegView(BaseView):
         astro_av = Array('f', [0.0, 0.0, 0.0])
 
         hdulist.close()
+
+        from ..processing import ImageProcessor
 
         image_processor = ImageProcessor(
             p_config,
@@ -5189,8 +6396,8 @@ class Fits2JpegView(BaseView):
         processing_start = time.time()
 
 
-        # use mtime for date
-        image_date = datetime.fromtimestamp(filename_p.stat().st_mtime)
+        # use createDate for date
+        image_date = fits_entry.createDate or datetime.fromtimestamp(filename_p.stat().st_mtime)
 
 
         image_processor.update_astrometric_data(image_date)
@@ -5214,7 +6421,7 @@ class Fits2JpegView(BaseView):
         image_processor.convert_16bit_to_8bit()
 
 
-        # verticle flip
+        # vertical flip
         if p_config.get('IMAGE_FLIP_V'):
             image_processor.flip_v()
 
@@ -5496,6 +6703,7 @@ class VideoViewerView(FormView):
             camera_id=self.camera.id,
             s3_prefix=self.s3_prefix,
             local=local,
+            smoke_enable=self.indi_allsky_config.get('SMOKE_ENABLE', True),
         )
 
         return context
@@ -5532,6 +6740,7 @@ class AjaxVideoViewerView(BaseView):
             camera_id=camera_id,
             s3_prefix=self.s3_prefix,
             local=local,
+            smoke_enable=self.indi_allsky_config.get('SMOKE_ENABLE', True),
         )
 
 
@@ -5596,6 +6805,7 @@ class MiniVideoViewerView(FormView):
             camera_id=self.camera.id,
             s3_prefix=self.s3_prefix,
             local=local,
+            smoke_enable=self.indi_allsky_config.get('SMOKE_ENABLE', True),
         )
 
         return context
@@ -5629,6 +6839,7 @@ class AjaxMiniVideoViewerView(BaseView):
             camera_id=camera_id,
             s3_prefix=self.s3_prefix,
             local=local,
+            smoke_enable=self.indi_allsky_config.get('SMOKE_ENABLE', True),
         )
 
 
@@ -5787,32 +6998,7 @@ class SystemInfoView(TemplateView):
     def get_context(self):
         import sys
         import platform
-        import astropy
-        import flask
-        import numpy
-        import cv2
-        import gunicorn
-        import cryptography
-
-        try:
-            import pycurl
-        except ImportError:
-            pycurl = None
-
-        try:
-            import paho.mqtt as paho_mqtt
-        except ImportError:
-            paho_mqtt = None
-
-        #try:
-        #    import PyIndi
-        #except ImportError:
-        #    PyIndi = None
-
-        try:
-            import skyfield
-        except ImportError:
-            skyfield = None
+        import importlib.metadata
 
         context = super(SystemInfoView, self).get_context()
 
@@ -5849,11 +7035,7 @@ class SystemInfoView(TemplateView):
         context['systemd_target'] = self.getSystemdTarget()
 
         context['indiserver_service_activestate'], context['indiserver_service_unitstate'] = self.getSystemdUnitStatus(app.config['INDISERVER_SERVICE_NAME'])
-        context['indiserver_timer_activestate'], context['indiserver_timer_unitstate'] = self.getSystemdUnitStatus(app.config['INDISERVER_TIMER_NAME'])
         context['indi_allsky_service_activestate'], context['indi_allsky_service_unitstate'] = self.getSystemdUnitStatus(app.config['ALLSKY_SERVICE_NAME'])
-        context['indi_allsky_timer_activestate'], context['indi_allsky_timer_unitstate'] = self.getSystemdUnitStatus(app.config['ALLSKY_TIMER_NAME'])
-        context['indiserver_next_trigger'] = self.getSystemdTimerTrigger(app.config['INDISERVER_TIMER_NAME'])
-        context['indi_allsky_next_trigger'] = self.getSystemdTimerTrigger(app.config['ALLSKY_TIMER_NAME'])
         context['gunicorn_indi_allsky_service_activestate'], context['gunicorn_indi_allsky_service_unitstate'] = self.getSystemdUnitStatus(app.config['GUNICORN_SERVICE_NAME'])
         context['gunicorn_indi_allsky_socket_activestate'], context['gunicorn_indi_allsky_socket_unitstate'] = self.getSystemdUnitStatus(app.config['GUNICORN_SOCKET_NAME'])
 
@@ -5865,40 +7047,39 @@ class SystemInfoView(TemplateView):
         else:
             context['cpu_bits'] = 32
 
-        context['gunicorn_version'] = str(getattr(gunicorn, '__version__', -1))
-        context['cryptography_version'] = str(getattr(cryptography, '__version__', -1))
-        context['cv2_version'] = str(getattr(cv2, '__version__', -1))
-        context['ephem_version'] = str(getattr(ephem, '__version__', -1))
-        context['numpy_version'] = str(getattr(numpy, '__version__', -1))
-        context['astropy_version'] = str(getattr(astropy, '__version__', -1))
-        context['flask_version'] = str(getattr(flask, '__version__', -1))
-        context['dbus_version'] = str(getattr(dbus, '__version__', -1))
+        def _get_package_version(name, fallback="Not installed"):
+            try:
+                return importlib.metadata.version(name)
+            except (importlib.metadata.PackageNotFoundError, Exception):
+                return fallback
 
+        context['gunicorn_version'] = _get_package_version('gunicorn')
+        context['cryptography_version'] = _get_package_version('cryptography')
+        context['ephem_version'] = _get_package_version('ephem')
+        context['numpy_version'] = _get_package_version('numpy')
+        context['astropy_version'] = _get_package_version('astropy')
+        context['flask_version'] = _get_package_version('flask')
+        context['dbus_python_version'] = _get_package_version('dbus-python')
 
-        if pycurl:
-            context['pycurl_version'] = str(getattr(pycurl, 'version', -1))
-        else:
-            context['pycurl_version'] = 'Not installed'
+        try:
+            import pkgconfig
+            context['libindi_version'] = pkgconfig.modversion('libindi')
+        except ImportError:
+            # separate exception handling
+            context['libindi_version'] = 'Info not available'
+        except pkgconfig.pkgconfig.PackageNotFoundError:
+            context['libindi_version'] = 'Info not available'
 
-        if paho_mqtt:
-            context['pahomqtt_version'] = str(getattr(paho_mqtt, '__version__', -1))
-        else:
-            context['pahomqtt_version'] = 'Not installed'
+        context['pyindi_client_version'] = _get_package_version('pyindi-client')
 
-        ### PyIndi no longer reports a version
-        #if PyIndi:
-        #    context['pyindi_version'] = '.'.join((
-        #        str(getattr(PyIndi, 'INDI_VERSION_MAJOR', -1)),
-        #        str(getattr(PyIndi, 'INDI_VERSION_MINOR', -1)),
-        #        str(getattr(PyIndi, 'INDI_VERSION_RELEASE', -1)),
-        #    ))
-        #else:
-        #    context['pyindi_version'] = 'Not installed'
+        opencv_ver = _get_package_version('opencv-python-headless', None)
+        if not opencv_ver:
+            opencv_ver = _get_package_version('opencv-python', 'Not installed')
+        context['opencv_python_version'] = opencv_ver
 
-        if skyfield:
-            context['skyfield_version'] = str(getattr(skyfield, '__version__', -1))
-        else:
-            context['skyfield_version'] = 'Not installed'
+        context['pycurl_version'] = _get_package_version('pycurl')
+        context['pahomqtt_version'] = _get_package_version('paho_mqtt')
+        context['skyfield_version'] = _get_package_version('skyfield')
 
 
         context['now'] = self.camera_now
@@ -6321,10 +7502,10 @@ class AjaxSystemInfoView(BaseView):
                 r = self.stopSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
             elif command == 'start':
                 r = self.startSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
-            #elif command == 'disable':
-            #    r = self.disableSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
-            #elif command == 'enable':
-            #    r = self.enableSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
+            elif command == 'disable':
+                r = self.disableSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
+            elif command == 'enable':
+                r = self.enableSystemdUnit(app.config['INDISERVER_SERVICE_NAME'])
             else:
                 errors_data = {
                     'COMMAND_HIDDEN' : ['Unhandled command'],
@@ -6352,32 +7533,10 @@ class AjaxSystemInfoView(BaseView):
                 r = self.stopSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
             elif command == 'start':
                 r = self.startSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
-            #elif command == 'disable':
-            #    r = self.disableSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
-            #elif command == 'enable':
-            #    r = self.enableSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
-            else:
-                errors_data = {
-                    'COMMAND_HIDDEN' : ['Unhandled command'],
-                }
-                return jsonify(errors_data), 400
-
-        elif service == app.config['INDISERVER_TIMER_NAME']:
-            if command == 'disable':
-                r = self.disableSystemdUnit(app.config['INDISERVER_TIMER_NAME'])
+            elif command == 'disable':
+                r = self.disableSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
             elif command == 'enable':
-                r = self.enableSystemdUnit(app.config['INDISERVER_TIMER_NAME'])
-            else:
-                errors_data = {
-                    'COMMAND_HIDDEN' : ['Unhandled command'],
-                }
-                return jsonify(errors_data), 400
-
-        elif service == app.config['ALLSKY_TIMER_NAME']:
-            if command == 'disable':
-                r = self.disableSystemdUnit(app.config['ALLSKY_TIMER_NAME'])
-            elif command == 'enable':
-                r = self.enableSystemdUnit(app.config['ALLSKY_TIMER_NAME'])
+                r = self.enableSystemdUnit(app.config['ALLSKY_SERVICE_NAME'])
             else:
                 errors_data = {
                     'COMMAND_HIDDEN' : ['Unhandled command'],
@@ -6394,6 +7553,15 @@ class AjaxSystemInfoView(BaseView):
                 return jsonify(errors_data), 400
 
         elif service == app.config['UPGRADE_ALLSKY_SERVICE_NAME']:
+            allsky_directory_p = Path(__file__).parent.parent.parent.absolute()
+            if allsky_directory_p.is_relative_to('/usr/share'):
+                app.logger.error('Cannot upgrade apt managed instance')
+                errors_data = {
+                    'COMMAND_HIDDEN' : ['Cannot upgrade apt managed instance.  Please use apt command on CLI.'],
+                }
+                return jsonify(errors_data), 400
+
+
             if command == 'start':
                 fs_list = psutil.disk_partitions(all=True)
                 for fs in fs_list:
@@ -6407,7 +7575,7 @@ class AjaxSystemInfoView(BaseView):
                         continue
 
 
-                    fs_free_mb = disk_usage.total / 1024.0 / 1024.0
+                    fs_free_mb = disk_usage.free / 1024.0 / 1024.0
                     if fs_free_mb < 1000:
                         errors_data = {
                             'COMMAND_HIDDEN' : ['Not enough available space on {0:s} filesystem'.format(fs.mountpoint)],
@@ -7253,28 +8421,37 @@ class AjaxIndiServerChangeView(BaseView):
         allsky_directory_p = Path(__file__).parent.parent.parent.absolute()
 
 
-        with io.open(str(allsky_directory_p.joinpath('service', 'indiserver.service')), 'r') as f_service_tmpl:
-            service_tmpl = f_service_tmpl.read()
+        if not allsky_directory_p.is_relative_to('/usr/share'):
+            # only refresh a user unit definition
+            with io.open(str(allsky_directory_p.joinpath('service', 'indiserver.service')), 'r') as f_service_tmpl:
+                service_tmpl = f_service_tmpl.read()
 
 
-        service_tmpl = service_tmpl.replace('%ALLSKY_DIRECTORY%', str(allsky_directory_p))\
-            .replace('%INDI_DRIVER_PATH%', str(indiserver_p.parent.absolute()))\
-            .replace('%INDI_PORT%', str(self.indi_allsky_config.get('INDI_PORT', 7624)))\
-            .replace('%INDI_CCD_DRIVER%', camera_server)\
-            .replace('%INDI_GPS_DRIVER%', gps_server)\
-            .replace('%INDISERVER_USER%', os.getlogin())
+            service_tmpl = service_tmpl.replace('%ALLSKY_DIRECTORY%', str(allsky_directory_p))\
+                .replace('%INDI_DRIVER_PATH%', str(indiserver_p.parent.absolute()))\
+                .replace('%INDISERVER_USER%', os.getlogin())
 
 
-        indiserver_service_p = Path(os.environ.get('HOME', '/home/{0:s}'.format(os.getlogin()))).joinpath('.config', 'systemd', 'user', app.config['INDISERVER_SERVICE_NAME'])
+            indiserver_service_p = Path(os.environ.get('HOME', '/home/{0:s}'.format(os.getlogin()))).joinpath('.config', 'systemd', 'user', app.config['INDISERVER_SERVICE_NAME'])
 
-        with io.open(str(indiserver_service_p), 'w') as f_indiserver_service:
-            f_indiserver_service.write(service_tmpl)
-
-
-        indiserver_service_p.chmod(0o644)
+            with io.open(str(indiserver_service_p), 'w') as f_indiserver_service:
+                f_indiserver_service.write(service_tmpl)
 
 
-        self.reloadSystemdUnits()
+            indiserver_service_p.chmod(0o644)
+
+
+            self.reloadSystemdUnits()
+
+
+        # re-create env file
+        indiserver_env_p = Path('/etc/indi-allsky/indiserver.env')
+        with io.open(str(indiserver_env_p), 'w') as f_indiserver_env:
+            f_indiserver_env.write('CCD_DRIVER={0:s}\n'.format(camera_server))
+            f_indiserver_env.write('GPS_DRIVER={0:s}\n'.format(gps_server))
+            f_indiserver_env.write('INDI_PORT={0:d}\n'.format(self.indi_allsky_config.get('INDI_PORT', 7624)))
+
+        indiserver_env_p.chmod(0o644)
 
 
         success_message = 'Reconfigure completed.'
@@ -7288,9 +8465,9 @@ class AjaxIndiServerChangeView(BaseView):
         return jsonify({'success-message' : success_message})
 
 
-    def reloadSystemdUnits(self, bus_type=dbus.SessionBus):
+    def reloadSystemdUnits(self, bus_type=None):
         try:
-            bus = bus_type()
+            bus = self._get_systemd_bus(bus_type)
         except dbus.exceptions.DBusException:
             # This happens in docker
             return 'D-Bus Unavailable', 'D-Bus Unavailable'
@@ -8103,7 +9280,7 @@ class AjaxFocusControllerView(BaseView):
         direction = str(request.json['DIRECTION'])
         degrees = int(request.json['STEP_DEGREES'])
 
-        app.logger.info('Focusing: {0:s}', direction)
+        app.logger.info('Focusing: %s', direction)
 
         try:
             focuser_interface = IndiAllSkyFocuserInterface(self.indi_allsky_config)
@@ -8157,6 +9334,8 @@ class AjaxLensSolverView(BaseView):
 
 
     def dispatch_request(self):
+        if not isinstance(request.json, dict):
+            return jsonify({'success': False, 'message': 'Expected a JSON object'}), 400
         action = str(request.json.get('action', ''))
 
         if action == 'solve':
@@ -8168,14 +9347,22 @@ class AjaxLensSolverView(BaseView):
 
 
     def solve(self):
+        if not app.config['LOGIN_DISABLED']:
+            if not current_user.is_admin:
+                return jsonify({'success': False, 'message': 'You do not have permission to run the lens solver'}), 403
+
         values, error = parseSolverRequestValues(request.json)
         if error:
             return jsonify({'success': False, 'message': error}), 400
 
         try:
+            if isinstance(request.json['camera_id'], bool) or isinstance(request.json['timestamp'], bool):
+                raise ValueError
             camera_id = int(request.json['camera_id'])
             timestamp = int(request.json['timestamp'])
-        except (KeyError, TypeError, ValueError):
+            if not 0 < camera_id < 2**63:
+                raise ValueError  # prevent integer overflow in the database driver
+        except (KeyError, TypeError, ValueError, OverflowError):
             return jsonify({'success': False, 'message': 'camera_id and timestamp required'}), 400
 
         # explicit check: an unknown camera_id would otherwise fall through to a FakeCamera (lat/long 0.0) and solve silently wrong
@@ -8192,9 +9379,9 @@ class AjaxLensSolverView(BaseView):
         # resolve by exact camera + timestamp (NEVER "latest"); a huge int can raise OverflowError/OSError, not just ValueError
         try:
             ts_dt = datetime.fromtimestamp(timestamp)
+            ts_dt_end = ts_dt + timedelta(seconds=1)
         except (OverflowError, OSError, ValueError):
             return jsonify({'success': False, 'message': 'Invalid timestamp'}), 400
-        ts_dt_end = ts_dt + timedelta(seconds=1)
 
         image_entry = IndiAllSkyDbImageTable.query\
             .filter(IndiAllSkyDbImageTable.camera_id == camera_id)\
@@ -8224,7 +9411,20 @@ class AjaxLensSolverView(BaseView):
             }), 429, {'Retry-After': str(self.LOCK_RETRY_AFTER_S)}
 
         try:
-            result = solver.solve(image_file, latitude, longitude, obstime_unix, values)
+            hints = {}
+            if values.get('CALIBRATION_ENABLED'):
+                binning = image_entry.binmode or 1
+                hints['binning'] = binning
+                if self.camera.width and self.camera.height:
+                    hints['sensor_shape'] = (self.camera.height // binning, self.camera.width // binning)
+            result = solver.solve(
+                image_file, latitude, longitude, obstime_unix, values,
+                lens_altitude=values.get('LENS_ALTITUDE', self.camera.alt),
+                pointing_azimuth=values.get('POINTING_AZIMUTH', (self.camera.data or {}).get('vs_pointing_azimuth', 0.0)),
+                **hints)
+            if result.get('calibration'):
+                result['calibration']['camera_uuid'] = self.camera.uuid
+                result['calibration']['context'][2] = self.camera_time_offset
         except Exception:  # noqa: BLE001
             # never return a raw exception string to the client
             app.logger.exception('Lens solver failed')
@@ -8240,11 +9440,18 @@ class AjaxLensSolverView(BaseView):
             if not current_user.is_admin:
                 return jsonify({'success': False, 'message': 'You do not have permission to make configuration changes'}), 403
 
-        values, error = parseSolverRequestValues(request.json)
+        data = dict(request.json)
+        # Legacy clients omit flips; validate their correction against the
+        # orientation that will actually remain in the saved configuration.
+        for key in ('FLIP_H', 'FLIP_V'):
+            data.setdefault(key, self.indi_allsky_config.get('VIRTUALSKY', {}).get(key, False))
+        values, error = parseSolverRequestValues(data, for_save=True)
         if error:
             return jsonify({'success': False, 'message': error}), 400
 
-        reload_on_save = bool(request.json.get('RELOAD_ON_SAVE', False))
+        reload_on_save = request.json.get('RELOAD_ON_SAVE', False)
+        if not isinstance(reload_on_save, bool):
+            return jsonify({'success': False, 'message': 'RELOAD_ON_SAVE must be a boolean'}), 400
 
         applySolvedValuesToConfig(self.indi_allsky_config, values)
 
@@ -9527,10 +10734,19 @@ class JsonImageProcessingView(JsonView):
                 'message' : 'No FITS images found',
             }
             return jsonify(json_data)
+        try:
+            filename_p = fits_entry.getLocalOrCachedPath(s3_prefix=self.s3_prefix)
+        except Exception as e:
+            app.logger.error('Error resolving FITS file: %s', str(e))
+            filename_p = None
 
-
-
-        filename_p = Path(fits_entry.getFilesystemPath())
+        if not filename_p or not filename_p.is_file():
+            json_data = {
+                'image_b64' : None,
+                'processing_elapsed_s' : 0.0,
+                'message' : 'FITS file not found',
+            }
+            return jsonify(json_data), 404
 
 
         p_config = self.indi_allsky_config.copy()
@@ -9722,7 +10938,16 @@ class JsonImageProcessingView(JsonView):
         p_config['LIGHTGRAPH_OVERLAY']['FONT_COLOR'] = [int(x) for x in lightgraph_overlay__font_color_str.split(',')]
 
 
-        hdulist = fits.open(filename_p)
+        try:
+            hdulist = fits.open(filename_p)
+        except OSError as e:
+            app.logger.error('Failed to open FITS file %s: %s', filename_p, str(e))
+            json_data = {
+                'image_b64' : None,
+                'processing_elapsed_s' : 0.0,
+                'message' : 'Bad FITS file',
+            }
+            return jsonify(json_data), 500
 
         exposure = float(hdulist[0].header.get('EXPTIME', 0))
         exposure_av = Array(ctypes.c_int32, [int(exposure * 1000000)])
@@ -9739,6 +10964,8 @@ class JsonImageProcessingView(JsonView):
         astro_av = Array('f', [0.0, 0.0, 0.0])
 
         hdulist.close()
+
+        from ..processing import ImageProcessor
 
         image_processor = ImageProcessor(
             p_config,
@@ -9808,8 +11035,8 @@ class JsonImageProcessingView(JsonView):
         if disable_processing:
             # just return original image with no processing
 
-            # use mtime for date
-            image_date = datetime.fromtimestamp(filename_p.stat().st_mtime)
+            # use createDate for date
+            image_date = fits_entry.createDate or datetime.fromtimestamp(filename_p.stat().st_mtime)
 
             image_processor.add(
                 filename_p,
@@ -9835,7 +11062,7 @@ class JsonImageProcessingView(JsonView):
             image_processor.rotate_angle()
 
 
-            # verticle flip
+            # vertical flip
             image_processor.flip_v()
 
             # horizontal flip
@@ -9857,12 +11084,22 @@ class JsonImageProcessingView(JsonView):
                     .limit(p_config['IMAGE_STACK_COUNT'] - 1)
 
                 for f_image in fits_image_query:
-                    f_image_p = f_image.getFilesystemPath()
+                    try:
+                        f_image_p = f_image.getLocalOrCachedPath(s3_prefix=self.s3_prefix)
+                    except Exception as e:
+                        app.logger.error('Error resolving stacked FITS file: %s', str(e))
+                        f_image_p = None
 
-                    # use mtime for date
-                    pre_image_date = datetime.fromtimestamp(f_image_p.stat().st_mtime)
+                    if not f_image_p or not f_image_p.is_file():
+                        continue
 
-                    alt_hdulist = fits.open(f_image_p)
+                    # use createDate for date
+                    pre_image_date = f_image.createDate or datetime.fromtimestamp(f_image_p.stat().st_mtime)
+
+                    try:
+                        alt_hdulist = fits.open(f_image_p)
+                    except OSError:
+                        continue
                     alt_exposure = float(alt_hdulist[0].header.get('EXPTIME', 0))
                     alt_gain = float(alt_hdulist[0].header.get('GAIN', 0))
                     alt_binning = int(alt_hdulist[0].header.get('XBINNING', 1))
@@ -9884,8 +11121,8 @@ class JsonImageProcessingView(JsonView):
                 message_list.append('Stacked {0:d} images'.format(p_config['IMAGE_STACK_COUNT']))
 
 
-            # use mtime for date
-            image_date = datetime.fromtimestamp(filename_p.stat().st_mtime)
+            # use createDate for date
+            image_date = fits_entry.createDate or datetime.fromtimestamp(filename_p.stat().st_mtime)
 
 
             image_processor.update_astrometric_data(image_date)
@@ -9936,7 +11173,7 @@ class JsonImageProcessingView(JsonView):
                 image_processor.rotate_angle()
 
 
-            # verticle flip
+            # vertical flip
             if p_config.get('IMAGE_FLIP_V'):
                 image_processor.flip_v()
 
@@ -10061,7 +11298,7 @@ class JsonImageProcessingView(JsonView):
 class LogView(TemplateView):
     page_title = 'Log Viewer'
     log_stream_view = 'indi_allsky.stream_log_view'
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
 
     def get_context(self):
@@ -10075,7 +11312,7 @@ class LogView(TemplateView):
 class LogIndiserverLogView(TemplateView):
     page_title = 'Indiserver Log Viewer'
     log_stream_view = 'indi_allsky.stream_indiserver_log_view'
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
 
     def get_context(self):
@@ -10087,14 +11324,15 @@ class LogIndiserverLogView(TemplateView):
 
 
 class StreamLogViewBase(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
     def __init__(self, **kwargs):
         super(StreamLogViewBase, self).__init__(**kwargs)
 
-        self.user_unit_name = 'changeme'
         self.syslog_facility = None
+        self.user_unit_name = None
+        self.unit_name = None
 
 
     def dispatch_request(self):
@@ -10109,10 +11347,13 @@ class StreamLogViewBase(BaseView):
             if not isinstance(self.syslog_facility, type(None)):
                 app.logger.info('Streaming log from facility %s', self.syslog_facility)
                 reader.add_match(SYSLOG_FACILITY=self.syslog_facility)
-            else:
-                # use unit name
+            elif not isinstance(self.user_unit_name, type(None)):
                 app.logger.info('Streaming log from user unit %s', self.user_unit_name)
                 reader.add_match(_SYSTEMD_USER_UNIT=self.user_unit_name)
+            else:
+                # use unit name
+                app.logger.info('Streaming log from system unit %s', self.unit_name)
+                reader.add_match(_SYSTEMD_UNIT=self.unit_name)
 
 
             reader.seek_tail()
@@ -10148,20 +11389,21 @@ class StreamLogView(StreamLogViewBase):
         super(StreamLogView, self).__init__(**kwargs)
 
         self.syslog_facility = '22'  # local6
-        #self.user_unit_name = app.config['ALLSKY_SERVICE_NAME']
         self.user_unit_name = None
+        self.unit_name = None
 
 
 class StreamIndiserverLogView(StreamLogViewBase):
     def __init__(self, **kwargs):
         super(StreamIndiserverLogView, self).__init__(**kwargs)
 
-        self.syslog_facility = None
-        self.user_unit_name = app.config['INDISERVER_SERVICE_NAME']
+        self.syslog_facility = '21'  # local5
+        self.user_unit_name = None
+        self.unit_name = None
 
 
 class LogDownloadView(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
@@ -10216,7 +11458,7 @@ class LogDownloadView(BaseView):
 
 
 class LogWebappDownloadView(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
@@ -10271,7 +11513,7 @@ class LogWebappDownloadView(BaseView):
 
 
 class LogSyslogDownloadView(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
@@ -10326,7 +11568,7 @@ class LogSyslogDownloadView(BaseView):
 
 
 class LogKernDownloadView(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
@@ -10381,7 +11623,7 @@ class LogKernDownloadView(BaseView):
 
 
 class LogDownloadJournalViewBase(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
@@ -10445,7 +11687,7 @@ class LogUpgradeDownloadView(LogDownloadJournalViewBase):
 
 class SupportInfoView(TemplateView):
     page_title = 'Support Info'
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
     def get_context(self):
         context = super(SupportInfoView, self).get_context()
@@ -10453,7 +11695,7 @@ class SupportInfoView(TemplateView):
 
 
 class JsonSupportInfoView(JsonView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
     def __init__(self, **kwargs):
         super(JsonSupportInfoView, self).__init__(**kwargs)
@@ -10651,11 +11893,14 @@ class UserInfoView(TemplateView):
 
 class AjaxCustomCssView(BaseView):
     methods = ['POST']
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
     def dispatch_request(self):
+        import re
         data = request.get_json(force=True, silent=True) or {}
         custom_css_new = str(data.get('custom_css', ''))
+        if re.search(r'@(plugin|import|source|config)\b', custom_css_new, re.IGNORECASE):
+            return jsonify({'success': False, 'error': 'Disallowed CSS directive'}), 400
         custom_css_path = os.path.join(app.static_folder, 'css', 'custom.css')
 
         try:
@@ -10741,6 +11986,13 @@ class AjaxUserInfoView(BaseView):
             current_user.password = hashed_password
             current_user.passwordDate = datetime.now()
 
+            # Increment session version to invalidate all other active sessions
+            user_data = dict(current_user.data) if current_user.data else {}
+            new_version = user_data.get('session_version', 0) + 1
+            user_data['session_version'] = new_version
+            current_user.data = user_data
+            session['local_session_version'] = new_version
+
 
         db.session.commit()
 
@@ -10768,7 +12020,7 @@ class UsersView(TemplateView):
 
 class ConfigListView(TemplateView):
     page_title = 'Config History'
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
     def get_context(self):
         context = super(ConfigListView, self).get_context()
@@ -10792,12 +12044,13 @@ class ConfigListView(TemplateView):
 
 
 class ConfigDownloadView(BaseView):
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
     methods = ['GET']
 
 
     redact_dict = {
         'OWNER' : 'REDACTED',
+        'WEBSOCKET_API_KEY' : 'REDACTED',
         'FILETRANSFER' : {
             'PASSWORD' : 'REDACTED',
             'PASSWORD_E' : '',
@@ -10813,6 +12066,10 @@ class ConfigDownloadView(BaseView):
         'SYNCAPI' : {
             'APIKEY' : 'REDACTED',
             'APIKEY_E' : '',
+        },
+        'ALLSKYMAP' : {
+            'API_KEY' : 'REDACTED',
+            'API_KEY_E' : '',
         },
         'PYCURL_CAMERA' : {
             'PASSWORD' : 'REDACTED',
@@ -11275,7 +12532,7 @@ class AjaxImageExcludeView(BaseView):
 
 class AjaxUploadYoutubeView(BaseView):
     methods = ['POST']
-    decorators = [login_required]
+    decorators = [login_required, admin_required]
 
 
     def __init__(self, **kwargs):
@@ -14230,12 +15487,20 @@ class WsShellView(BaseView):
         import threading
         import select
         import simple_websocket
+        from .misc import is_valid_ws_origin
+
+        if not is_valid_ws_origin(request):
+            return 'Forbidden', 403
 
         if not current_user.is_authenticated:
             return 'Unauthorized', 401
 
         if not current_user.is_admin:
             return 'Unauthorized', 401
+
+        if not self.verify_admin_network():
+            return 'Unauthorized', 401
+
 
         ws = simple_websocket.Server.accept(request.environ)
 
@@ -14336,6 +15601,10 @@ class WsEventsView(BaseView):
     def dispatch_request(self):
         import simple_websocket
         from ..events import event_manager
+        from .misc import is_valid_ws_origin
+
+        if not is_valid_ws_origin(request):
+            return 'Forbidden', 403
 
         api_key = request.args.get('api_key') or request.args.get('token') or request.headers.get('X-API-Key')
         if not api_key and request.headers.get('Authorization'):
@@ -14345,6 +15614,7 @@ class WsEventsView(BaseView):
 
         auth_required = app.config.get('INDI_ALLSKY_AUTH_ALL_VIEWS', False)
         if auth_required and not current_user.is_authenticated:
+            import hmac
             valid_keys = set()
             db_ws_key = str(getattr(self, 'indi_allsky_config', {}).get('WEBSOCKET_API_KEY', '')).strip()
             if db_ws_key:
@@ -14352,11 +15622,9 @@ class WsEventsView(BaseView):
             flask_ws_key = str(app.config.get('WEBSOCKET_API_KEY', '')).strip()
             if flask_ws_key:
                 valid_keys.add(flask_ws_key)
-            secret_key = str(app.config.get('SECRET_KEY', '')).strip()
-            if secret_key and secret_key != 'CHANGEME':
-                valid_keys.add(secret_key)
 
-            if not api_key or api_key.strip() not in valid_keys:
+            provided_key = api_key.strip() if api_key else ''
+            if not provided_key or not any(hmac.compare_digest(provided_key, k) for k in valid_keys):
                 return 'Unauthorized', 401
 
         ws = simple_websocket.Server.accept(request.environ)
@@ -14461,6 +15729,10 @@ class WsControlView(BaseView):
     def dispatch_request(self):
         import simple_websocket
         from ..events import event_manager
+        from .misc import is_valid_ws_origin
+
+        if not is_valid_ws_origin(request):
+            return 'Forbidden', 403
 
         api_key = request.args.get('api_key') or request.args.get('token') or request.headers.get('X-API-Key')
         if not api_key and request.headers.get('Authorization'):
@@ -14468,7 +15740,8 @@ class WsControlView(BaseView):
             if auth_h.startswith('Bearer '):
                 api_key = auth_h[7:].strip()
 
-        # Control endpoint ALWAYS requires authentication
+        # Control endpoint ALWAYS requires admin session (+ admin network) or dedicated API key
+        import hmac
         valid_keys = set()
         db_ws_key = str(getattr(self, 'indi_allsky_config', {}).get('WEBSOCKET_API_KEY', '')).strip()
         if db_ws_key:
@@ -14476,13 +15749,14 @@ class WsControlView(BaseView):
         flask_ws_key = str(app.config.get('WEBSOCKET_API_KEY', '')).strip()
         if flask_ws_key:
             valid_keys.add(flask_ws_key)
-        secret_key = str(app.config.get('SECRET_KEY', '')).strip()
-        if secret_key and secret_key != 'CHANGEME':
-            valid_keys.add(secret_key)
 
-        if not current_user.is_authenticated and (not api_key or api_key.strip() not in valid_keys):
-            app.logger.warning("WS control auth failed for client %s (provided: '%s', valid_keys count: %d)", request.remote_addr, api_key, len(valid_keys))
-            return 'Unauthorized - API key or admin session required for /ws/control', 401
+        provided_key = api_key.strip() if api_key else ''
+        key_valid = bool(provided_key and any(hmac.compare_digest(provided_key, k) for k in valid_keys))
+
+        if not key_valid:
+            if not current_user.is_authenticated or not current_user.is_admin or not self.verify_admin_network():
+                app.logger.warning("WS control auth failed for client %s (valid_keys count: %d)", request.remote_addr, len(valid_keys))
+                return 'Unauthorized - API key or admin session required for /ws/control', 401
 
         ws = simple_websocket.Server.accept(request.environ)
         event_manager.register(ws)
@@ -14599,7 +15873,14 @@ class WsControlView(BaseView):
                             'allsky': app.config.get('ALLSKY_SERVICE_NAME', 'indi-allsky.service'),
                             'gunicorn': app.config.get('GUNICORN_SERVICE_NAME', 'gunicorn-indi-allsky.service'),
                         }
-                        unit_name = unit_map.get(service_name, service_name)
+                        unit_name = unit_map.get(service_name)
+                        if not unit_name:
+                            ws.send(json.dumps({
+                                "event": "error",
+                                "timestamp": time.time(),
+                                "data": {"message": "Unknown service"}
+                            }, default=str))
+                            continue
                         try:
                             if msg_type == 'stop_service':
                                 self.stopSystemdUnit(unit_name)
@@ -14647,7 +15928,7 @@ class WsControlView(BaseView):
 
 
 class ESP32ImageView(BaseView):
-    decorators = []
+    decorators = [login_optional_media]
 
     VALID_SIZES = (240, 280, 320, 720, 800)
     DEFAULT_SIZE = 240
@@ -14759,11 +16040,14 @@ class ESP32ImageView(BaseView):
                 return None
 
 
-# images are normally served directly by the web server, this is a backup method
+# images are normally served through Flask media auth when enabled
 @bp_allsky.route('/images/<path:path>')  # noqa: E302
+@login_optional_media
 def images_folder(path):
     app.logger.warning('Serving image file: %s', path)
-    return send_from_directory(app.config['INDI_ALLSKY_IMAGE_FOLDER'], path)
+    response = send_from_directory(app.config['INDI_ALLSKY_IMAGE_FOLDER'], path)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 bp_allsky.add_url_rule('/ajax/status_update', view_func=AjaxStatusUpdateView.as_view('ajax_status_update_view'))
@@ -14775,6 +16059,8 @@ bp_allsky.add_url_rule('/', view_func=IndexImgView.as_view('index_view', templat
 bp_allsky.add_url_rule('/index_canvas', view_func=IndexCanvasView.as_view('index_canvas_view', template_name='index_canvas.html'))
 bp_allsky.add_url_rule('/index_img', view_func=IndexImgView.as_view('index_img_view', template_name='index_img.html'))
 bp_allsky.add_url_rule('/js/latest', view_func=JsonLatestImageView.as_view('js_latest_image_view'))
+bp_allsky.add_url_rule('/companion', view_func=CompanionView.as_view('companion_view'))
+bp_allsky.add_url_rule('/js/companion', view_func=JsonCompanionView.as_view('js_companion_view'))
 bp_allsky.add_url_rule('/panorama', view_func=LatestPanoramaImgView.as_view('latest_panorama_view', template_name='index_img.html'))
 bp_allsky.add_url_rule('/panorama_canvas', view_func=LatestPanoramaCanvasView.as_view('latest_panorama_canvas_view', template_name='index_canvas.html'))
 bp_allsky.add_url_rule('/panorama_img', view_func=LatestPanoramaImgView.as_view('latest_panorama_img_view', template_name='index_img.html'))
@@ -14800,7 +16086,8 @@ bp_allsky.add_url_rule('/js/loopraw', view_func=JsonRawImageLoopView.as_view('js
 
 bp_allsky.add_url_rule('/sqm', view_func=SqmView.as_view('sqm_view', template_name='sqm.html'))
 
-bp_allsky.add_url_rule('/charts', view_func=ChartView.as_view('chart_view', template_name='chart.html'))
+bp_allsky.add_url_rule('/charts', view_func=ChartView.as_view('chart_view', template_name='charts.html'))
+bp_allsky.add_url_rule('/ajax/charts', view_func=AjaxChartConfigView.as_view('ajax_chart_config_view'))
 bp_allsky.add_url_rule('/js/charts', view_func=JsonChartView.as_view('js_chart_view'))
 
 bp_allsky.add_url_rule('/imageviewer', view_func=ImageViewerView.as_view('imageviewer_view', template_name='imageviewer.html'))
@@ -14904,6 +16191,12 @@ bp_allsky.add_url_rule('/camera', view_func=CameraLensView.as_view('camera_lens_
 bp_allsky.add_url_rule('/lag', view_func=ImageLagView.as_view('image_lag_view', template_name='lag.html'))
 bp_allsky.add_url_rule('/adu', view_func=RollingAduView.as_view('rolling_adu_view', template_name='adu.html'))
 bp_allsky.add_url_rule('/darks', view_func=DarkFramesView.as_view('darks_view', template_name='darks.html'))
+bp_allsky.add_url_rule('/ajax/darks/plan', view_func=AjaxDarkAutomationPlanView.as_view('ajax_darks_plan_view'))
+bp_allsky.add_url_rule('/ajax/darks/start', view_func=AjaxDarkAutomationStartView.as_view('ajax_darks_start_view'))
+bp_allsky.add_url_rule('/ajax/darks/flush', view_func=AjaxDarkLibraryFlushView.as_view('ajax_darks_flush_view'))
+bp_allsky.add_url_rule('/ajax/darks/eligibility', view_func=AjaxDarkLibraryEligibilityView.as_view('ajax_darks_eligibility_view'))
+bp_allsky.add_url_rule('/ajax/darks/status/<int:task_id>', view_func=AjaxDarkAutomationStatusView.as_view('ajax_darks_status_view'))
+bp_allsky.add_url_rule('/ajax/darks/cancel/<int:task_id>', view_func=AjaxDarkAutomationCancelView.as_view('ajax_darks_cancel_view'))
 bp_allsky.add_url_rule('/mask', view_func=MaskView.as_view('mask_view', template_name='mask.html'))
 bp_allsky.add_url_rule('/camerasimulator', view_func=CameraSimulatorView.as_view('camera_simulator_view', template_name='camera_simulator.html'))
 bp_allsky.add_url_rule('/imagecirclehelper', view_func=ImageCircleHelperView.as_view('image_circle_helper_view', template_name='imagecirclehelper.html'))

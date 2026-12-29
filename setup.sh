@@ -80,6 +80,8 @@ WEB_EMAIL="${INDIALLSKY_WEB_EMAIL:-}"
 OPTIONAL_PYTHON_MODULES="${INDIALLSKY_OPTIONAL_PYTHON_MODULES:-false}"
 GPIO_PYTHON_MODULES="${INDIALLSKY_GPIO_PYTHON_MODULES:-false}"
 
+# The PyPi module is now usable
+PYINDI_2_2_0="pyindi-client >= 2.3.0"
 PYINDI_2_0_4="git+https://github.com/indilib/pyindi-client.git@d8ad88f#egg=pyindi-client"
 PYINDI_2_0_0="git+https://github.com/indilib/pyindi-client.git@674706f#egg=pyindi-client"
 PYINDI_1_9_9="git+https://github.com/indilib/pyindi-client.git@ce808b7#egg=pyindi-client"
@@ -155,6 +157,16 @@ MEM_TOTAL=$(grep MemTotal /proc/meminfo | awk "{print \$2}")
 PGRP=$(id -ng)
 
 
+if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    echo
+    echo "Please do not run $(basename "$0") with a virtualenv active"
+    echo "Run \"deactivate\" to exit your current virtualenv"
+    echo
+    echo
+    exit 1
+fi
+
+
 if which whiptail >/dev/null 2>&1; then
     ### whiptail might not be installed on first run
     WHIPTAIL_BIN=$(which whiptail)
@@ -164,18 +176,34 @@ if which whiptail >/dev/null 2>&1; then
 fi
 
 
-echo "###############################################"
-echo "### Welcome to the indi-allsky setup script ###"
-echo "###############################################"
-
-
-if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+if [ -z "${CAMERA_INTERFACE:-}" ] && [ -n "${WHIPTAIL_BIN:-}" ]; then
+    "$WHIPTAIL_BIN" \
+        --title "NEW METHOD OF INSTALLATION" \
+        --msgbox "There is now an official APT repository:\n\n  https://apt.indi-allsky.org\n\nInstallation guide:\n  https://github.com/aaronwmorris/indi-allsky/wiki/Getting-Started\n\nMigration guide:\n  https://github.com/aaronwmorris/indi-allsky/wiki/Setup-to-Deb-Migration\n\n\nIt is *NOT* a requirement to migrate to the apt repository.  You may continue using the setup.sh to manage your installation." 0 0
+else
+    cat <<EOF
+####################################################################################
+########################   NEW METHOD OF INSTALLATION   ############################
+####################################################################################
+###                                                                              ###
+###  There is now an official APT repository:                                    ###
+###                                                                              ###
+###    https://apt.indi-allsky.org                                               ###
+###                                                                              ###
+###  Installation guide:                                                         ###
+###    https://github.com/aaronwmorris/indi-allsky/wiki/Getting-Started          ###
+###  Migration guide:                                                            ###
+###    https://github.com/aaronwmorris/indi-allsky/wiki/Setup-to-Deb-Migration   ###
+###                                                                              ###
+###                                                                              ###
+###  It is *NOT* a requirement to migrate to the apt repository.  You may        ###
+###  continue using the setup.sh to manage your installation.                    ###
+###                                                                              ###
+####################################################################################
+EOF
     echo
-    echo "Please do not run $(basename "$0") with a virtualenv active"
-    echo "Run \"deactivate\" to exit your current virtualenv"
     echo
-    echo
-    exit 1
+    sleep 5
 fi
 
 
@@ -349,8 +377,18 @@ if systemctl --quiet is-enabled "nginx.service" 2>/dev/null; then
     fi
 fi
 
+if systemctl --quiet is-enabled "caddy.service" 2>/dev/null; then
+    echo
+    echo "Detected caddy web server is active"
+    echo
 
-if [ -n "${WHIPTAIL_BIN:-}" ]; then
+    #sleep 3
+
+    WEBSERVER="caddy"
+fi
+
+
+if [ -z "${CAMERA_INTERFACE:-}" ] && [ -n "${WHIPTAIL_BIN:-}" ]; then
     "$WHIPTAIL_BIN" \
         --title "Welcome to indi-allsky" \
         --msgbox "*** Welcome to the indi-allsky setup script ***\n\nDistribution: $DISTRO_ID\nRelease: $DISTRO_VERSION_ID\nArch: $CPU_ARCH\nBits: $CPU_BITS\n\nCPUs: $CPU_TOTAL\nMemory: $MEM_TOTAL kB\n\nINDI Port: $INDI_PORT\n\nWeb Server: $WEBSERVER\nHTTP Port: $HTTP_PORT\nHTTPS Port: $HTTPS_PORT" 0 0
@@ -616,7 +654,9 @@ if [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "raspbian" ]]; then
     fi
 
 elif [[ "$DISTRO_ID" == "ubuntu" ]]; then
-    if [[ "$DISTRO_VERSION_ID" == "24.04" ]]; then
+    if [[ "$DISTRO_VERSION_ID" == "26.04" ]]; then
+        DISTRO="ubuntu_26.04"
+    elif [[ "$DISTRO_VERSION_ID" == "24.04" ]]; then
         DISTRO="ubuntu_24.04"
     elif [[ "$DISTRO_VERSION_ID" == "22.04" ]]; then
         DISTRO="ubuntu_22.04"
@@ -651,6 +691,7 @@ fi
 ### These are the default requirements which may be overridden
 VIRTUALENV_REQ=requirements/requirements_latest.txt
 VIRTUALENV_REQ_OPT=requirements/requirements_optional.txt
+VIRTUALENV_REQ_CHARTS=requirements/requirements_charts.txt
 VIRTUALENV_REQ_POST=requirements/requirements_empty.txt
 VIRTUALENV_REQ_GPIO=requirements/requirements_gpio.txt
 
@@ -669,7 +710,7 @@ if [[ "$DISTRO" == "debian_13" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
     elif [ "$CPU_BITS" == "32" ]; then
         VIRTUALENV_REQ=requirements/requirements_latest_32.txt
@@ -688,15 +729,15 @@ if [[ "$DISTRO" == "debian_13" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3 \
         python3-dev \
@@ -768,18 +809,18 @@ if [[ "$DISTRO" == "debian_13" ]]; then
 
     if [ "$CPU_BITS" != "32" ]; then
         # not available on 32-bit platforms
-        sudo apt-get -y install \
+        sudo apt -y install \
             libatlas-ecmwf-dev
     fi
 
 
     # this can fail on non-raspberry pi OS repos
-    sudo apt-get -y install \
+    sudo apt -y install \
         liblgpio-dev || true
 
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -799,7 +840,7 @@ if [[ "$DISTRO" == "debian_13" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-bin \
             libindi-data \
             libindi-dev \
@@ -828,7 +869,7 @@ if [[ "$DISTRO" == "debian_13" ]]; then
     fi
 
     if [[ "$INSTALL_LIBCAMERA" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             rpicam-apps
     fi
 
@@ -845,7 +886,7 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
     elif [ "$CPU_BITS" == "32" ]; then
         VIRTUALENV_REQ=requirements/requirements_latest_32.txt
@@ -864,15 +905,15 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3 \
         python3-dev \
@@ -944,7 +985,7 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -958,7 +999,7 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-full \
             libindi-dev \
             indi-webcam \
@@ -983,7 +1024,7 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
     fi
 
     if [[ "$INSTALL_LIBCAMERA" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             rpicam-apps
     fi
 
@@ -1000,10 +1041,10 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_empty.txt
     else
-        VIRTUALENV_REQ=requirements/requirements_debian11.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_debian11.txt
     fi
 
 
@@ -1018,15 +1059,15 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3 \
         python3-dev \
@@ -1097,7 +1138,7 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -1111,7 +1152,7 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-full \
             libindi-dev \
             indi-webcam \
@@ -1138,7 +1179,7 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
 
     if [[ "$INSTALL_LIBCAMERA" == "true" ]]; then
         # this can fail on non-raspberry pi OS repos
-        sudo apt-get -y install \
+        sudo apt -y install \
             libcamera-apps || true
     fi
 
@@ -1153,7 +1194,7 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
 
     PYTHON_BIN=python3.7
 
-    VIRTUALENV_REQ=requirements/requirements_debian10.txt
+    VIRTUALENV_REQ=requirements/legacy/requirements_debian10.txt
     VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
 
 
@@ -1176,15 +1217,15 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3 \
         python3-dev \
@@ -1238,7 +1279,7 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -1252,7 +1293,7 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-full \
             libindi-dev \
             indi-rpicam \
@@ -1276,6 +1317,168 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
             indi-gpsd \
             indi-gpsnmea
     fi
+
+elif [[ "$DISTRO" == "ubuntu_26.04" ]]; then
+    RSYSLOG_USER=syslog
+    RSYSLOG_GROUP=adm
+
+    APACHE_ETC="/etc/apache2"
+    APACHE_SERVICE_NAME="apache2.service"
+
+    MYSQL_ETC="/etc/mysql"
+
+    PYTHON_BIN=python3.14
+
+
+    if [ "$CPU_BITS" == "32" ]; then
+        VIRTUALENV_REQ=requirements/requirements_latest_32.txt
+        VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
+    fi
+
+
+    if [[ "$CPU_ARCH" == "x86_64" && "$CPU_BITS" == "64" ]]; then
+        if [[ ! -f "${INDI_DRIVER_PATH}/indiserver" && ! -f "/usr/local/bin/indiserver" ]]; then
+            sudo add-apt-repository -y ppa:mutlaqja/ppa
+        fi
+    elif [[ "$CPU_ARCH" == "aarch64" && "$CPU_BITS" == "64" ]]; then
+        if [[ ! -f "${INDI_DRIVER_PATH}/indiserver" && ! -f "/usr/local/bin/indiserver" ]]; then
+            sudo add-apt-repository -y ppa:mutlaqja/ppa
+        fi
+    else
+        INSTALL_INDI="false"
+
+        if [[ ! -f "${INDI_DRIVER_PATH}/indiserver" && ! -f "/usr/local/bin/indiserver" ]]; then
+            echo
+            echo
+            echo "There are not prebuilt indi packages for this distribution"
+            echo "Please run ./misc/build_indi.sh before running setup.sh"
+            echo
+            echo
+            exit 1
+        fi
+    fi
+
+
+    sudo apt update
+
+
+    if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
+        sudo apt -y full-upgrade
+    fi
+
+
+    sudo apt -y install \
+        build-essential \
+        python3 \
+        python3-dev \
+        python3-venv \
+        python3-pip \
+        virtualenv \
+        cmake \
+        gfortran \
+        whiptail \
+        bc \
+        procps \
+        rsyslog \
+        cron \
+        git \
+        cpio \
+        tzdata \
+        locales \
+        ca-certificates \
+        avahi-daemon \
+        swig \
+        libatlas-ecmwf-dev \
+        libimath-dev \
+        libopenexr-dev \
+        libgtk-3-0t64 \
+        libssl-dev \
+        libxml2-dev \
+        libxslt1-dev \
+        libgnutls28-dev \
+        libcurl4-gnutls-dev \
+        libcfitsio-dev \
+        libnova-dev \
+        libdbus-1-dev \
+        libglib2.0-dev \
+        libffi-dev \
+        libopencv-dev \
+        libopenblas-dev \
+        libraw-dev \
+        libgeos-dev \
+        libtiff-dev \
+        libjpeg8-dev \
+        libopenjp2-7-dev \
+        libpng-dev \
+        zlib1g-dev \
+        libfreetype-dev \
+        liblcms2-dev \
+        libwebp-dev \
+        libcap-dev \
+        tcl8.6-dev \
+        tk8.6-dev \
+        python3-tk \
+        libharfbuzz-dev \
+        libfribidi-dev \
+        libxcb1-dev \
+        default-libmysqlclient-dev \
+        pkgconf \
+        rustc \
+        cargo \
+        ffmpeg \
+        gifsicle \
+        jq \
+        sqlite3 \
+        libgpiod3 \
+        i2c-tools \
+        network-manager \
+        udisks2 \
+        dnsmasq-base \
+        polkitd \
+        libsystemd-dev \
+        dbus-user-session
+
+    if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
+        sudo apt -y install \
+            mariadb-server
+    fi
+
+
+    if [[ "$INSTALL_INDI" == "true" && -f "/usr/bin/indiserver" ]]; then
+        if ! whiptail --title "indi software update" --yesno "INDI is already installed, would you like to upgrade the software?" 0 0 --defaultno; then
+            INSTALL_INDI="false"
+        fi
+    fi
+
+    if [[ "$INSTALL_INDI" == "true" ]]; then
+        sudo apt -y install \
+            indi-bin \
+            libindi-data \
+            libindi-dev \
+            indi-webcam \
+            indi-asi \
+            libasi \
+            indi-qhy \
+            libqhy \
+            indi-playerone \
+            libplayerone \
+            indi-svbony \
+            libsvbony \
+            libsvbonycam \
+            libaltaircam \
+            libmeadecam \
+            libmallincam \
+            libmicam \
+            libnncam \
+            indi-toupbase \
+            libtoupcam \
+            indi-gphoto \
+            indi-sx \
+            indi-dsi \
+            indi-gpsd \
+            indi-gpsnmea
+    fi
+
 elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
     RSYSLOG_USER=syslog
     RSYSLOG_GROUP=adm
@@ -1289,7 +1492,7 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
     elif [ "$CPU_BITS" == "32" ]; then
         VIRTUALENV_REQ=requirements/requirements_latest_32.txt
@@ -1320,15 +1523,15 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3 \
         python3-dev \
@@ -1400,7 +1603,7 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -1412,7 +1615,7 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-bin \
             libindi-data \
             libindi-dev \
@@ -1442,7 +1645,7 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
 
 
     #if [[ "$INSTALL_LIBCAMERA" == "true" ]]; then
-    #    sudo apt-get -y install \
+    #    sudo apt -y install \
     #        rpicam-apps
     #fi
 
@@ -1460,7 +1663,7 @@ elif [[ "$DISTRO" == "ubuntu_22.04" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_latest_post_32.txt
     elif [ "$CPU_BITS" == "32" ]; then
         VIRTUALENV_REQ=requirements/requirements_latest_32.txt
@@ -1491,15 +1694,15 @@ elif [[ "$DISTRO" == "ubuntu_22.04" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3.11 \
         python3.11-dev \
@@ -1574,7 +1777,7 @@ elif [[ "$DISTRO" == "ubuntu_22.04" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -1586,7 +1789,7 @@ elif [[ "$DISTRO" == "ubuntu_22.04" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-full \
             libindi-dev \
             indi-webcam \
@@ -1623,10 +1826,10 @@ elif [[ "$DISTRO" == "ubuntu_20.04" ]]; then
 
 
     if [ "$CPU_ARCH" == "armv6l" ]; then
-        VIRTUALENV_REQ=requirements/requirements_latest_armv6l.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_latest_armv6l.txt
         VIRTUALENV_REQ_POST=requirements/requirements_empty.txt
     else
-        VIRTUALENV_REQ=requirements/requirements_debian11.txt
+        VIRTUALENV_REQ=requirements/legacy/requirements_debian11.txt
     fi
 
 
@@ -1653,15 +1856,15 @@ elif [[ "$DISTRO" == "ubuntu_20.04" ]]; then
     fi
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         python3.9 \
         python3.9-dev \
@@ -1735,7 +1938,7 @@ elif [[ "$DISTRO" == "ubuntu_20.04" ]]; then
         dbus-user-session
 
     if [[ "$USE_MYSQL_DATABASE" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             mariadb-server
     fi
 
@@ -1747,7 +1950,7 @@ elif [[ "$DISTRO" == "ubuntu_20.04" ]]; then
     fi
 
     if [[ "$INSTALL_INDI" == "true" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             indi-full \
             libindi-dev \
             indi-webcam \
@@ -1882,12 +2085,12 @@ fi
 
 if [[ "$STELLARMATE" == "true" ]]; then
     # nginx already installed
-    #sudo apt-get -y install \
+    #sudo apt -y install \
     #    nginx
 
     # stellarmate does not install libindi-dev by default
     if ! dpkg -s libindi-dev >/dev/null; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             libindi-dev
     fi
 elif [[ "$ASTROBERRY3" == "true" ]]; then
@@ -1895,7 +2098,7 @@ elif [[ "$ASTROBERRY3" == "true" ]]; then
 
     # astroberry 3 does not install libindi-dev by default
     if ! dpkg -s libindi-dev >/dev/null; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             libindi-dev
     fi
 elif [[ "$ASTROBERRY2" == "true" ]]; then
@@ -1904,13 +2107,13 @@ elif [[ "$ASTROBERRY2" == "true" ]]; then
 else
     if [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "ubuntu" || "$DISTRO_ID" == "raspbian" || "$DISTRO_ID" == "linuxmint" ]]; then
         if [ "$WEBSERVER" == "nginx" ]; then
-            sudo apt-get -y install \
+            sudo apt -y install \
                 nginx
         elif [ "$WEBSERVER" == "caddy" ]; then
-            sudo apt-get -y install \
+            sudo apt -y install \
                 caddy
         elif [ "$WEBSERVER" == "apache" ]; then
-            sudo apt-get -y install \
+            sudo apt -y install \
                 apache2
         else
             echo
@@ -1980,7 +2183,7 @@ fi
 if systemctl --quiet is-enabled "${INDISERVER_SERVICE_NAME}" 2>/dev/null; then
     # system
     INSTALL_INDISERVER="false"
-elif systemctl --user --quiet is-enabled "${INDISERVER_SERVICE_NAME}.timer" 2>/dev/null; then
+elif systemctl --user --quiet is-enabled "${INDISERVER_SERVICE_NAME}.service" 2>/dev/null; then
     while [ -z "${INSTALL_INDISERVER:-}" ]; do
         # user
         if whiptail --title "indiserver update" --yesno "An indiserver service is already defined, would you like to replace it?\n\nThis is normally not needed during an upgrade.\n\nIf you are trying change camera vendors, choose YES" 0 0 --defaultno; then
@@ -2040,6 +2243,10 @@ if whiptail --title "GPIO Python Modules" --yesno "Would you like to install GPI
     GPIO_PYTHON_MODULES=true
 fi
 
+if whiptail --title "Saved-image Chart Rendering" --yesno "Would you like to install Matplotlib for optional charts baked into new capture images? (Adds compiled scientific packages and may take longer on older Raspberry Pi models)" 0 0 --defaultno; then
+    SAVED_IMAGE_CHARTS=true
+fi
+
 
 # shellcheck source=/dev/null
 source "${ALLSKY_DIRECTORY}/virtualenv/indi-allsky/bin/activate"
@@ -2057,6 +2264,10 @@ if [ "${GPIO_PYTHON_MODULES}" == "true" ]; then
     PIP_REQ_ARGS+=("-r" "${ALLSKY_DIRECTORY}/${VIRTUALENV_REQ_GPIO}")
 fi
 
+if [ "${SAVED_IMAGE_CHARTS}" == "true" ]; then
+    PIP_REQ_ARGS+=("-r" "${ALLSKY_DIRECTORY}/${VIRTUALENV_REQ_CHARTS}")
+fi
+
 pip3 install "${PIP_REQ_ARGS[@]}"
 
 
@@ -2066,7 +2277,7 @@ pip3 install -r "${ALLSKY_DIRECTORY}/${VIRTUALENV_REQ_POST}"
 
 # replace rpi.gpio module with rpi.lgpio in some cases
 if [ "${GPIO_PYTHON_MODULES}" == "true" ]; then
-    if [[ "$DISTRO" == "debian_13" || "$DISTRO" == "debian_12" || "$DISTRO" == "ubuntu_24.04" ]]; then
+    if [[ "$DISTRO" == "debian_13" || "$DISTRO" == "debian_12" || "$DISTRO" == "ubuntu_26.04" || "$DISTRO" == "ubuntu_24.04" ]]; then
         if [[ "$CPU_ARCH" == "aarch64" || "$CPU_ARCH" == "armv7l" ]]; then
             pip3 uninstall -y RPi.GPIO rpi.lgpio
 
@@ -2080,6 +2291,7 @@ fi
 
 # pyindi-client setup
 SUPPORTED_INDI_VERSIONS=(
+    "2.2.5"
     "2.2.4"
     "2.2.3"
     "2.2.2"
@@ -2160,24 +2372,59 @@ done
 
 
 
-if [ "$INDI_VERSION" == "2.0.3" ]; then
-    pip3 install "$PYINDI_2_0_0"
+if [ "$INDI_VERSION" == "2.1.9" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.8" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.7" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.6" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.5" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.4" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.3" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.2" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.1" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.1.0" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.9" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.8" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.7" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.6" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.5" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.4" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_4"
+elif [ "$INDI_VERSION" == "2.0.3" ]; then
+    PYINDI_SPEC="$PYINDI_2_0_0"
 elif [ "$INDI_VERSION" == "2.0.2" ]; then
-    pip3 install "$PYINDI_2_0_0"
+    PYINDI_SPEC="$PYINDI_2_0_0"
 elif [ "$INDI_VERSION" == "2.0.1" ]; then
-    pip3 install "$PYINDI_2_0_0"
+    PYINDI_SPEC="$PYINDI_2_0_0"
 elif [ "$INDI_VERSION" == "2.0.0" ]; then
-    pip3 install "$PYINDI_2_0_0"
+    PYINDI_SPEC="$PYINDI_2_0_0"
 elif [ "$INDI_VERSION" == "1.9.9" ]; then
-    pip3 install "$PYINDI_1_9_9"
+    PYINDI_SPEC="$PYINDI_1_9_9"
 elif [ "$INDI_VERSION" == "1.9.8" ]; then
-    pip3 install "$PYINDI_1_9_8"
+    PYINDI_SPEC="$PYINDI_1_9_8"
 elif [ "$INDI_VERSION" == "1.9.7" ]; then
-    pip3 install "$PYINDI_1_9_8"
+    PYINDI_SPEC="$PYINDI_1_9_8"
 else
     # default to latest release
-    pip3 install "$PYINDI_2_0_4"
+    PYINDI_SPEC="$PYINDI_2_2_0"
 fi
+
+
+pip3 install "$PYINDI_SPEC"
 
 
 ### Camera ###
@@ -2288,26 +2535,25 @@ if [ "$INSTALL_INDISERVER" == "true" ]; then
     echo
     echo "**** Setting up indiserver service ****"
 
-
-    # timer
-    cp -f "${ALLSKY_DIRECTORY}/service/${INDISERVER_SERVICE_NAME}.timer" "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.timer"
-    chmod 644 "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.timer"
-
+    # remove legacy timer if present
+    if [[ -f "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.timer" ]]; then
+        systemctl --user disable "${INDISERVER_SERVICE_NAME}.timer" 2>/dev/null || true
+        rm -f "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.timer"
+    fi
 
     TMP1=$(mktemp)
     sed \
      -e "s|%INDI_DRIVER_PATH%|$INDI_DRIVER_PATH|g" \
      -e "s|%ALLSKY_DIRECTORY%|$ALLSKY_DIRECTORY|g" \
      -e "s|%INDISERVER_USER%|$USER|g" \
-     -e "s|%INDI_PORT%|$INDI_PORT|g" \
-     -e "s|%INDI_CCD_DRIVER%|$CCD_DRIVER|g" \
-     -e "s|%INDI_GPS_DRIVER%|$GPS_DRIVER|g" \
      "${ALLSKY_DIRECTORY}/service/indiserver.service" > "$TMP1"
 
 
     cp -f "$TMP1" "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.service"
     chmod 644 "${HOME}/.config/systemd/user/${INDISERVER_SERVICE_NAME}.service"
     [[ -f "$TMP1" ]] && rm -f "$TMP1"
+
+    # indiserver.env setup after /etc/indi-allsky is created
 else
     echo
     echo
@@ -2317,9 +2563,11 @@ fi
 
 
 echo "**** Setting up indi-allsky service ****"
-# timer
-cp -f "${ALLSKY_DIRECTORY}/service/${ALLSKY_SERVICE_NAME}.timer" "${HOME}/.config/systemd/user/${ALLSKY_SERVICE_NAME}.timer"
-chmod 644 "${HOME}/.config/systemd/user/${ALLSKY_SERVICE_NAME}.timer"
+# remove legacy timer if present
+if [[ -f "${HOME}/.config/systemd/user/${ALLSKY_SERVICE_NAME}.timer" ]]; then
+    systemctl --user disable "${ALLSKY_SERVICE_NAME}.timer" 2>/dev/null || true
+    rm -f "${HOME}/.config/systemd/user/${ALLSKY_SERVICE_NAME}.timer"
+fi
 
 
 TMP2=$(mktemp)
@@ -2372,9 +2620,6 @@ chmod 644 "${HOME}/.config/systemd/user/${UPGRADE_ALLSKY_SERVICE_NAME}.service"
 echo "**** Enabling services ****"
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-
-# indi-allsky service is started by the timer (2 minutes after boot)
-systemctl --user disable "${ALLSKY_SERVICE_NAME}.service"
 
 # gunicorn service is started by the socket
 systemctl --user disable "${GUNICORN_SERVICE_NAME}.service"
@@ -2494,6 +2739,18 @@ fi
 chmod 600 "${ALLSKY_ETC}/indi-allsky.env"
 
 
+if [ "$INSTALL_INDISERVER" == "true" ]; then
+    INDISERVER_ENV="${ALLSKY_ETC}/indiserver.env"
+    sudo tee "$INDISERVER_ENV" <<EOF
+INDI_PORT="$INDI_PORT"
+CCD_DRIVER="$CCD_DRIVER"
+GPS_DRIVER="$GPS_DRIVER"
+EOF
+    sudo chown "$USER":"$PGRP" "$INDISERVER_ENV"
+    sudo chmod 644 "$INDISERVER_ENV"
+fi
+
+
 echo "**** Flask config ****"
 TMP_FLASK=$(mktemp --suffix=.json)
 jq \
@@ -2501,11 +2758,9 @@ jq \
  --arg indi_allsky_docroot "$HTDOCS_FOLDER" \
  --arg migration_folder "$MIGRATION_FOLDER" \
  --arg allsky_service_name "${ALLSKY_SERVICE_NAME}.service" \
- --arg allsky_timer_name "${ALLSKY_SERVICE_NAME}.timer" \
  --arg indiserver_service_name "${INDISERVER_SERVICE_NAME}.service" \
- --arg indiserver_timer_name "${INDISERVER_SERVICE_NAME}.timer" \
  --arg gunicorn_service_name "${GUNICORN_SERVICE_NAME}.service" \
- '.SQLALCHEMY_DATABASE_URI = $sqlalchemy_database_uri | .INDI_ALLSKY_DOCROOT = $indi_allsky_docroot | .MIGRATION_FOLDER = $migration_folder | .ALLSKY_SERVICE_NAME = $allsky_service_name | .ALLSKY_TIMER_NAME = $allsky_timer_name | .INDISERVER_SERVICE_NAME = $indiserver_service_name | .INDISERVER_TIMER_NAME = $indiserver_timer_name | .GUNICORN_SERVICE_NAME = $gunicorn_service_name' \
+ '.SQLALCHEMY_DATABASE_URI = $sqlalchemy_database_uri | .INDI_ALLSKY_DOCROOT = $indi_allsky_docroot | .MIGRATION_FOLDER = $migration_folder | .ALLSKY_SERVICE_NAME = $allsky_service_name | .INDISERVER_SERVICE_NAME = $indiserver_service_name | .GUNICORN_SERVICE_NAME = $gunicorn_service_name' \
  "${ALLSKY_DIRECTORY}/flask.json_template" > "$TMP_FLASK"
 
 
@@ -2578,7 +2833,7 @@ if "$WHIPTAIL_BIN" --title "OIDC Single Sign-On Authentication" --yesno "Do you 
     OIDC_CLIENT_SECRET=$(jq -r '.OIDC_CLIENT_SECRET // ""' "${ALLSKY_ETC}/flask.json")
     OIDC_DISCOVERY_ENDPOINT=$(jq -r '.OIDC_DISCOVERY_ENDPOINT // ""' "${ALLSKY_ETC}/flask.json")
     OIDC_USERINFO_ENDPOINT=$(jq -r '.OIDC_USERINFO_ENDPOINT // ""' "${ALLSKY_ETC}/flask.json")
-    OIDC_SCOPES=$(jq -r '.OIDC_SCOPES // "openid email profile offline_access"' "${ALLSKY_ETC}/flask.json")
+    OIDC_SCOPES=$(jq -r '.OIDC_SCOPES // "openid email profile"' "${ALLSKY_ETC}/flask.json")
     OIDC_USERNAME_CLAIM=$(jq -r '.OIDC_USERNAME_CLAIM // "preferred_username"' "${ALLSKY_ETC}/flask.json")
     OIDC_PKCE=$(jq -r '.OIDC_PKCE // true' "${ALLSKY_ETC}/flask.json")
 
@@ -2835,7 +3090,7 @@ TMP_LOCATION=$(mktemp --suffix=.json)
 jq \
     --argjson latitude "$LOCATION_LATITUDE_INPUT" \
     --argjson longitude "$LOCATION_LONGITUDE_INPUT" \
-    '.LOCATION_LATITUDE = $latitude | .LOCATION_LONGITUDE = $longitude' "${TMP_CONFIG_DUMP}" > "$TMP_LOCATION"
+    '.LOCATION_LATITUDE = $latitude | .LOCATION_LONGITUDE = $longitude | .SMOKE_ENABLE = ($latitude > 0 and $longitude < 0)' "${TMP_CONFIG_DUMP}" > "$TMP_LOCATION"
 
 cat "$TMP_LOCATION" > "$TMP_CONFIG_DUMP"
 
@@ -2985,6 +3240,11 @@ elif [[ "$WEBSERVER" == "nginx" && "$ASTROBERRY2" == "true" ]]; then
     sudo systemctl restart nginx
 
 elif [[ "$WEBSERVER" == "nginx" ]]; then
+    if systemctl --quiet is-active caddy.service; then
+        echo "!!! WARNING - caddy is active - This might interfere with apache !!!"
+        sleep 3
+    fi
+
     if systemctl --quiet is-active "$APACHE_SERVICE_NAME"; then
         echo "!!! WARNING - apache2 is active - This might interfere with nginx !!!"
         sleep 3
@@ -3102,6 +3362,11 @@ elif [[ "$WEBSERVER" == "nginx" ]]; then
     sudo systemctl restart nginx
 
 elif [[ "$WEBSERVER" == "apache" ]]; then
+    if systemctl --quiet is-active caddy.service; then
+        echo "!!! WARNING - caddy is active - This might interfere with apache !!!"
+        sleep 3
+    fi
+
     if systemctl --quiet is-active nginx.service; then
         echo "!!! WARNING - nginx is active - This might interfere with apache !!!"
         sleep 3
@@ -3382,8 +3647,92 @@ elif [[ "$WEBSERVER" == "caddy" ]]; then
         sleep 3
     fi
 
-    # FUTURE - setup caddy here
 
+    if [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "ubuntu" || "$DISTRO_ID" == "raspbian" || "$DISTRO_ID" == "linuxmint" ]]; then
+        while [ -z "${WEBSERVER_CONFIG:-}" ]; do
+            if whiptail --title "Web Server Configuration" --yesno "Do you want to update the web server configuration?\n\nIf you have performed customizations to the caddy config, you should choose \"no\"\n\n(Hint: Most people should pick \"yes\")" 0 0; then
+                WEBSERVER_CONFIG="true"
+            else
+                WEBSERVER_CONFIG="false"
+            fi
+        done
+
+
+        if [ "$WEBSERVER_CONFIG" == "true" ]; then
+            echo "**** Setup caddy service ****"
+            TMP_HTTP=$(mktemp)
+            sed \
+             -e "s|%ALLSKY_DIRECTORY%|$ALLSKY_DIRECTORY|g" \
+             -e "s|%IMAGE_FOLDER%|$IMAGE_FOLDER|g" \
+             -e "s|%HTTP_PORT%|$HTTP_PORT|g" \
+             -e "s|%HTTPS_PORT%|$HTTPS_PORT|g" \
+             -e "s|%UPSTREAM_SERVER%|unix/$DB_FOLDER/$GUNICORN_SERVICE_NAME.sock|g" \
+             "${ALLSKY_DIRECTORY}/service/caddy_indi-allsky.conf" > "$TMP_HTTP"
+
+
+            # backup existing config
+            sudo cp -f "/etc/caddy/Caddyfile" "/etc/caddy/backup_Caddyfile_$(date +%Y%m%d_%H%M%S)"
+
+
+            sudo cp -f "$TMP_HTTP" /etc/caddy/Caddyfile
+            sudo chown root:root /etc/caddy/Caddyfile
+            sudo chmod 644 /etc/caddy/Caddyfile
+
+
+            if [[ ! -d "/etc/caddy/ssl" ]]; then
+                sudo mkdir /etc/caddy/ssl
+            fi
+
+            sudo chown root:root /etc/caddy/ssl
+            sudo chmod 755 /etc/caddy/ssl
+
+
+            if [[ ! -e "/etc/caddy/ssl/indi-allsky_caddy.key" || ! -e "/etc/caddy/ssl/indi-allsky_caddy.pem" ]]; then
+                sudo rm -f /etc/caddy/ssl/indi-allsky_caddy.key
+                sudo rm -f /etc/caddy/ssl/indi-allsky_caddy.pem
+
+                SHORT_HOSTNAME=$(hostname -s)
+                HTTP_KEY_TMP=$(mktemp --suffix=.key)
+                HTTP_CRT_TMP=$(mktemp --suffix=.pem)
+
+                # sudo has problems with process substitution <()
+                openssl req \
+                    -x509 \
+                    -days 3650 \
+                    -newkey ec \
+                    -sha384 \
+                    -nodes \
+                    -pkeyopt ec_paramgen_curve:secp384r1 \
+                    -subj "/CN=${SHORT_HOSTNAME}" \
+                    -addext "subjectAltName=DNS:${SHORT_HOSTNAME},DNS:${SHORT_HOSTNAME}.local,DNS:localhost" \
+                    -keyout "$HTTP_KEY_TMP" \
+                    -out "$HTTP_CRT_TMP"
+
+                sudo cp -f "$HTTP_KEY_TMP" /etc/caddy/ssl/indi-allsky_caddy.key
+                sudo cp -f "$HTTP_CRT_TMP" /etc/caddy/ssl/indi-allsky_caddy.pem
+
+                rm -f "$HTTP_KEY_TMP"
+                rm -f "$HTTP_CRT_TMP"
+            fi
+
+
+            sudo chown root:caddy /etc/caddy/ssl/indi-allsky_caddy.key
+            sudo chmod 640 /etc/caddy/ssl/indi-allsky_caddy.key
+            sudo chown root:root /etc/caddy/ssl/indi-allsky_caddy.pem
+            sudo chmod 644 /etc/caddy/ssl/indi-allsky_caddy.pem
+
+            # system certificate store
+            sudo cp -f /etc/caddy/ssl/indi-allsky_caddy.pem /usr/local/share/ca-certificates/indi-allsky_caddy.crt
+            sudo chown root:root /usr/local/share/ca-certificates/indi-allsky_caddy.crt
+            sudo chmod 644 /usr/local/share/ca-certificates/indi-allsky_caddy.crt
+            sudo update-ca-certificates
+        fi
+    fi
+
+
+    # Always do this
+    sudo systemctl enable caddy
+    sudo systemctl restart caddy
 else
     echo
     echo "Unknown web server: $WEBSERVER"
@@ -3550,9 +3899,7 @@ fi
 
 
 if [ "$INSTALL_INDISERVER" == "true" ]; then
-    systemctl --user enable "${INDISERVER_SERVICE_NAME}.timer"
-    # indiserver service is started by the timer (30 seconds after boot)
-    systemctl --user disable "${INDISERVER_SERVICE_NAME}.service"
+    systemctl --user enable "${INDISERVER_SERVICE_NAME}.service"
 
 
     while [ -z "${RESTART_INDISERVER:-}" ]; do
@@ -3618,9 +3965,9 @@ done
 
 
 if [ "$INDIALLSKY_AUTOSTART" == "true" ]; then
-    systemctl --user enable "${ALLSKY_SERVICE_NAME}.timer"
+    systemctl --user enable "${ALLSKY_SERVICE_NAME}.service"
 else
-    systemctl --user disable "${ALLSKY_SERVICE_NAME}.timer"
+    systemctl --user disable "${ALLSKY_SERVICE_NAME}.service"
 fi
 
 

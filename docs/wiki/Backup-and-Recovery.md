@@ -14,8 +14,11 @@ Database backups can be automatically uploaded to a remote FTP/SFTP server using
 ## Database
 ### SQLite database
 #### Manual Backup with Backup API
-```
-# Backup (backup API)
+```bash
+# Via indi-allsky-ctl (Debian packages):
+sudo indi-allsky-ctl backup-db
+
+# Or manually via sqlite3:
 DB_BACKUP="backup_indi-allsky_sqlite_$(date +%Y%m%d_%H%M%S).sqlite"
 sqlite3 "/var/lib/indi-allsky/indi-allsky.sqlite" ".backup $DB_BACKUP"
 gzip "$DB_BACKUP"
@@ -66,6 +69,10 @@ Service environment variables are located at `/etc/indi-allsky/indi-allsky.env`.
 Images and videos are normally located at `/var/www/html/allsky/images/`
 
 # Migrate to a newer OS
+
+> [!NOTE]
+> **Debian Package (`.deb`) Users**: On Debian package installations, manage services using systemd system commands (`sudo systemctl disable --now indi-allsky.timer`, `sudo systemctl restart gunicorn-indi-allsky`, `sudo systemctl enable --now indi-allsky.timer`). Testing the capture binary manually is done via `/var/lib/indi-allsky/venv/bin/python /usr/lib/indi-allsky/allsky.py run`.
+
 1. Install a new OS
 1. Perform full indi-allsky setup as if setting up a new system
 1. Disable indi-allsky auto-start on new system
@@ -99,7 +106,9 @@ Images and videos are normally located at `/var/www/html/allsky/images/`
 
         rsync -prv /var/www/html/allsky/images/. username@newallsky.local:/var/www/html/allsky/images/.
 
-1. Re-run `setup.sh` on the new system to fix any outstanding file permissions issues.
+1. Restore permissions on the new system:
+    * **Debian packages**: `sudo indi-allsky-ctl fix-perms`
+    * **Legacy `setup.sh`**: Re-run `./setup.sh` to fix any outstanding file permissions issues.
 1. If all is well, you should be able to view images in the Gallery, Image Viewer, and Timelapse views.
 1. Move your camera to the new system
     * Reboot your system if you hot-plugged your camera.

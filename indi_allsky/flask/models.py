@@ -156,14 +156,116 @@ class IndiAllSkyDbFileBase(db.Model):
     def getUrl(self, s3_prefix='', local=True):
         if not local:
             if self.remote_url:
-                return self.remote_url
+                if str(self.remote_url).startswith(('http://', 'https://')):
+                    return self.remote_url
+                return ''
             elif self.s3_key:
-                return '{0:s}/{1:s}'.format(str(s3_prefix), self.s3_key)
+                prefix = str(s3_prefix).rstrip('/')
+                key = str(self.s3_key).lstrip('/')
+                return '{0:s}/{1:s}'.format(prefix, key)
 
 
-        rel_filename_p = self.getRelativePath()
+        try:
+            rel_filename_p = self.getRelativePath()
+            return Path('images').joinpath(rel_filename_p)
+        except ValueError:
+            return Path(self.filename)
 
-        return Path('images').joinpath(rel_filename_p)
+
+    def getLocalOrCachedPath(self, s3_prefix='', timeout=30.0):
+        try:
+            filename_p = self.getFilesystemPath()
+            if filename_p.is_file():
+                return filename_p
+        except Exception:
+            filename_p = Path(self.filename)
+
+        # If not on local filesystem, check for remote asset
+        if not s3_prefix and hasattr(self, 'camera') and self.camera and self.camera.s3_prefix:
+            s3_prefix = self.camera.s3_prefix
+
+        if self.remote_url:
+            remote_url = self.remote_url
+        elif s3_prefix and self.s3_key:
+            prefix = str(s3_prefix).rstrip('/')
+            key = str(self.s3_key).lstrip('/')
+            remote_url = '{0:s}/{1:s}'.format(prefix, key)
+        else:
+            return None
+
+        if not str(remote_url).startswith(('http://', 'https://')):
+            return None
+
+        import hashlib
+        import ipaddress
+        import logging
+        import os
+        import socket
+        import tempfile
+        import time
+        from urllib.parse import urlsplit
+
+        remote_url_str = str(remote_url)
+        parsed = urlsplit(remote_url_str)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return None
+
+        try:
+            addr_infos = socket.getaddrinfo(parsed.hostname, None)
+            for info in addr_infos:
+                ip_obj = ipaddress.ip_address(info[4][0])
+                if not ip_obj.is_global:
+                    return None
+        except (OSError, ValueError):
+            return None
+
+        suffix = filename_p.suffix if filename_p.suffix else '.fit'
+
+        cache_dir = Path(tempfile.gettempdir()).joinpath('indi_allsky_cache')
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            cache_dir.chmod(0o700)
+        except OSError:
+            pass
+
+        url_hash = hashlib.sha256(remote_url_str.encode('utf-8')).hexdigest()
+        cached_path = cache_dir.joinpath(f"{url_hash}{suffix}")
+
+        if cached_path.is_file() and cached_path.stat().st_size > 0:
+            return cached_path
+
+        max_bytes = 128 * 1024 * 1024
+        temp_path = cached_path.with_suffix(f".tmp_{os.getpid()}_{time.time_ns()}")
+        try:
+            import requests
+            with requests.get(remote_url_str, stream=True, timeout=timeout, allow_redirects=False) as r:
+                r.raise_for_status()
+                total_bytes = 0
+                with open(temp_path, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            total_bytes += len(chunk)
+                            if total_bytes > max_bytes:
+                                raise ValueError('Remote asset exceeds maximum size')
+                            f.write(chunk)
+
+            temp_path.replace(cached_path)
+            return cached_path
+        except Exception as e:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+
+            logger = logging.getLogger('indi_allsky')
+            try:
+                if app:
+                    logger = app.logger
+            except Exception:
+                pass
+            logger.error('Failed to download remote file from %s: %s', remote_url_str, str(e))
+            return None
 
 
     def getFilesystemPath(self):

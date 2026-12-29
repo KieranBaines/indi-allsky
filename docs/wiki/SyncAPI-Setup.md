@@ -10,45 +10,107 @@ _The indi-allsky web interface requires the use of a Virtual Private Server [VPS
 * `remote` - The server receiving the uploaded files
 
 ## Distributions
-* Debian 13
-    * Raspberry Pi OS 13
-* Debian 12
-    * Raspberry Pi OS 12
-* Debian 11
-    * Raspberry Pi OS 11
+* Ubuntu 26.04
 * Ubuntu 24.04
 * Ubuntu 22.04
+* Debian 13 (Raspberry Pi OS 13)
+* Debian 12 (Raspberry Pi OS 12)
+* Debian 11 (Raspberry Pi OS 11)
 
 
-## Install remote server
-Install the indi-allsky web application on the remote server.  The server needs the ability to run a gunicorn service via systemd and a reverse proxy using Apache.  It is also possible to use Nginx as a reverse proxy (manual setup).
+## Install Remote Server
 
+Choose **either** Method 1 (APT package, recommended) **or** Method 2 (manual source install). Both paths produce a web-only `indi-allsky` instance and then proceed to **Generate API Key on Remote Server** below.
+
+### Method 1: APT Package Installation (Recommended)
+On your remote VPS or cloud server running Debian or Ubuntu, install `indi-allsky` via the official APT repository (the former `indi-allsky-web` package is now included in the unified `indi-allsky` package):
+
+```bash
+# 1. Add GPG Keyring
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://apt.indi-allsky.org/key.gpg | \
+  sudo gpg --dearmor -o /etc/apt/keyrings/indi-allsky.gpg
+sudo chmod a+r /etc/apt/keyrings/indi-allsky.gpg
+
+# 2. Add APT Repository Source
+sudo tee /etc/apt/sources.list.d/indi-allsky.sources <<EOF
+Types: deb
+URIs: https://apt.indi-allsky.org
+Suites: $(lsb_release -cs)
+Components: nightly
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/indi-allsky.gpg
+EOF
+
+# 3. Install Package
+sudo apt update
+sudo apt install -y indi-allsky
 ```
+
+During installation, answer **Yes** to the **Web-only instance** prompt (Step 1). This skips camera/hardware prompts and disables `indi-allsky.service` and `indiserver.service`, leaving only the web server and `gunicorn-indi-allsky` running.
+
+* **Already installed?** Re-run `sudo dpkg-reconfigure indi-allsky`, decline reusing the existing config, and select **Yes** for **Web-only instance**.
+* **Unattended / non-interactive install:** Preseed the debconf selection before `apt install`:
+  ```bash
+  echo "indi-allsky indi-allsky/web_only_instance boolean true" | sudo debconf-set-selections
+  ```
+
+---
+
+### Method 2: Manual Source Installation (`web_only_setup.sh`)
+On a vanilla host without the APT package, clone the repository and run `misc/web_only_setup.sh` (do **not** use `setup.sh` for web-only installs):
+```bash
+sudo apt update && sudo apt install -y git
+git clone https://github.com/aaronwmorris/indi-allsky.git
+cd indi-allsky
 ./misc/web_only_setup.sh
 ```
 
-## Generate API key
-On the remote indi-allsky server, after the web server is deployed, generate an API key for the remote user.  You may create a dedicated user account for the sync activity.
+## Generate API Key on Remote Server
 
-* Create user
+On the remote `indi-allsky` server, provision a dedicated synchronization user account and generate an API key.
 
-        source virtualenv/indi-allsky/bin/activate
-        
-        $ ./misc/usertool.py adduser -u syncuser
-        Password (not echoed):
-        Password (again):
-        Name: SyncAPI user
-        Email: foo@example.com
+### Option 1: Web Administration Interface (Recommended)
+1. Navigate to `/indi-allsky/users` on the remote server as an administrative user.
+2. Select **Add User**, set username (e.g. `syncuser`), email, and password.
+3. Grant **Admin** privileges (required for media creation endpoints).
+4. In the user details modal, click **Generate API Key** and copy the generated 64-character token.
 
-* Set admin
+---
 
-        $ ./misc/usertool.py setadmin -u syncuser
+### Option 2: Command-Line Interface
 
-* Generate API key
+#### Debian Package (`.deb`) Installations
+```bash
+# 1. Create synchronization user
+sudo indi-allsky-ctl user-add -u syncuser -f "SyncAPI Ingestion" -e "sync@example.local"
 
-        $ ./misc/usertool.py genapikey -u syncuser
+# 2. Grant administrative rights
+sudo /var/lib/indi-allsky/venv/bin/python /usr/share/indi-allsky/misc/usertool.py setadmin -u syncuser
 
-        API key: 00000000000000000000000000000000000000000000000000
+# 3. Generate API key
+sudo /var/lib/indi-allsky/venv/bin/python /usr/share/indi-allsky/misc/usertool.py genapikey -u syncuser
+```
+
+#### Source / Git (`setup.sh`) Installations
+```bash
+source /var/lib/indi-allsky/virtualenv/bin/activate
+# Or from git checkout: source virtualenv/indi-allsky/bin/activate
+
+# 1. Create synchronization user
+python ./misc/usertool.py adduser -u syncuser -f "SyncAPI Ingestion" -e "sync@example.local"
+
+# 2. Grant administrative rights
+python ./misc/usertool.py setadmin -u syncuser
+
+# 3. Generate API key
+python ./misc/usertool.py genapikey -u syncuser
+```
+The utility outputs a 64-character hexadecimal API token:
+```text
+API key: a1b2c3d4e5f6...
+```
+
 
 ## Setup syncapi
 Navigate to the config URL in the local server and enable the SyncAPI and add the following details.
@@ -61,6 +123,12 @@ Save and restart
 
 ### Enable multiple upload workers (optional)
 You may also enable multiple upload workers so that a single transfer does not halt all upload activities.  More workers requires more memory to support the additional processes.  2GB of memory is recommended for additional workers.
+
+
+## Public Exposure & Reverse Proxy Hardening (Cloudflare Tunnel)
+* Keep `INDI_ALLSKY_AUTH_ALL_VIEWS` set to `false` (default) if you want an unauthenticated public gallery while keeping administrative actions protected by Flask-Login.
+* **Never** set `LOGIN_DISABLED` to `true` on an internet-exposed server; `LOGIN_DISABLED` disables all authentication checks, allowing anonymous visitors to modify configuration, delete media, or shut down the system.
+* To expose a read-only public gallery via Cloudflare Tunnel or a reverse proxy with no login surface, block or gate `/indi-allsky/login`, `/indi-allsky/config`, `/indi-allsky/users`, and `/indi-allsky/admin` at the tunnel/proxy (or protect them with Cloudflare Access), while allowing public gallery paths and `/indi-allsky/sync/v1/*` (which always requires a valid `username` and 64-character `apikey`).
 
 
 ## Timestamps and Timezones

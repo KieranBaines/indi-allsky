@@ -74,12 +74,15 @@ class BaseView(View):
         self.docker = bool(os.environ.get('INDIALLSKY_DOCKER'))
 
 
-    def cameraSetup(self, camera_id=None):
+    def cameraSetup(self, camera_id=None, *, include_sunset=True):
         if not self.camera:
             self.camera = self.getCameraById(camera_id)
 
         self.local_indi_allsky = self.camera.local
-        self.getSunSetDate()
+        self.sun_set_date = None
+        self.camera_is_night = True
+        if include_sunset:
+            self.getSunSetDate()
 
         self.daytime_capture = self.camera.daytime_capture
         self.daytime_capture_save = self.camera.daytime_capture_save
@@ -94,7 +97,10 @@ class BaseView(View):
         else:
             self.camera_data = dict()
 
-        self.camera_time_offset = self.camera.utc_offset - datetime.now().astimezone().utcoffset().total_seconds()
+        if self.local_indi_allsky:
+            self.camera_time_offset = 0
+        else:
+            self.camera_time_offset = self.camera.utc_offset - datetime.now().astimezone().utcoffset().total_seconds()
         self.camera_now = datetime.now() + timedelta(seconds=self.camera_time_offset)
 
 
@@ -139,7 +145,8 @@ class BaseView(View):
     def getCameraPrivacyLatLong(self, camera):
         # reduce precision for privacy
         if self.indi_allsky_config.get('PRIVACY_MODE'):
-            return float(round(camera.latitude)), float(round(camera.longitude))
+            return tuple(float(round(value)) if value is not None else None
+                         for value in (camera.latitude, camera.longitude))
 
         return camera.latitude, camera.longitude
 
@@ -165,31 +172,20 @@ class BaseView(View):
                     continue
 
 
+        client_addr = (request.remote_addr or '').strip()
+
+        try:
+            client_ip = ipaddress.ip_address(client_addr)
+        except ValueError:
+            app.logger.error('Invalid IP: %s', client_addr)
+            return False
+
         for net in network_list:
             try:
                 admin_network = ipaddress.ip_network(net, strict=False)
             except ValueError:
                 app.logger.error('Invalid network: %s', net)
                 continue
-
-
-            if request.headers.get('X-Forwarded-For'):
-                remote_addrs = request.headers.get('X-Forwarded-For')
-            else:
-                remote_addrs = request.remote_addr
-
-
-            remote_addrs_list = remote_addrs.split(',')
-
-            # we only want to validate the last IP in the list
-            client_addr = remote_addrs_list[-1].strip()
-
-            try:
-                client_ip = ipaddress.ip_address(client_addr)
-            except ValueError:
-                app.logger.error('Invalid IP: %s', client_addr)
-                continue
-
 
             if client_ip in admin_network:
                 app.logger.info('Matched client IP %s in admin network %s', str(client_ip), str(admin_network))
@@ -206,6 +202,9 @@ class BaseView(View):
         longitude = self.camera.longitude
         latitude = self.camera.latitude
         elevation = self.camera.elevation
+        if longitude is None or latitude is None or self.camera.nightSunAlt is None:
+            self.sun_set_date = None
+            return
 
         # this can be eventually removed
         if isinstance(elevation, type(None)):
@@ -226,17 +225,17 @@ class BaseView(View):
         obs.date = utcnow
 
         obs.horizon = math.radians(self.camera.nightSunAlt)
-        sun.compute(obs)
-
         try:
             self.sun_set_date = obs.next_setting(sun, use_center=True).datetime()
+            sun.compute(obs)
+            self.camera_is_night = sun.alt <= obs.horizon
             #app.logger.info('Sun set date: %s', self.sun_set_date)
         except ephem.AlwaysUpError:
-            # northern hemisphere
             self.sun_set_date = None
+            self.camera_is_night = False
         except ephem.NeverUpError:
-            # southern hemisphere
             self.sun_set_date = None
+            self.camera_is_night = True
 
 
     def get_indi_allsky_status(self):
@@ -260,6 +259,12 @@ class BaseView(View):
         now = time.time()
 
         if now > (watchdog_time + 600):
+            self._miscDb.addNotification(
+                NotificationCategory.GENERAL,
+                'watchdog',
+                'Watchdog expired.  indi-allsky may be in a failed state.',
+                expire=timedelta(minutes=60),
+            )
             data['status'] = '<span class="tw:text-error">DOWN</span>'
             return data
 
@@ -270,17 +275,6 @@ class BaseView(View):
         if self.indi_allsky_config.get('FOCUS_MODE', False):
             data['status'] = '<span class="tw:text-warning">FOCUS MODE</span>'
             return data
-
-
-        if now > (watchdog_time + 600):
-            # this notification is only supposed to fire if the program is
-            # running normally and the watchdog timestamp is older than 10 minutes
-            self._miscDb.addNotification(
-                NotificationCategory.GENERAL,
-                'watchdog',
-                'Watchdog expired.  indi-allsky may be in a failed state.',
-                expire=timedelta(minutes=60),
-            )
 
 
         try:
@@ -696,6 +690,8 @@ class BaseView(View):
             'smoke_rating_status' : '',
         }
 
+        if not self.indi_allsky_config.get('SMOKE_ENABLE', True):
+            return data
 
         if not self.camera_data:
             data['smoke_rating'] = 'No data'
@@ -759,6 +755,7 @@ class BaseView(View):
 
     def get_image_data(self):
         if self.latest_image_entry:
+            image_metadata = self.latest_image_entry.data or dict()
             data = {
                 'exposure'        : self.latest_image_entry.exposure,
                 'exp_elapsed'     : self.latest_image_entry.exp_elapsed,
@@ -770,10 +767,8 @@ class BaseView(View):
                 'stars'           : self.latest_image_entry.stars,
                 'detections'      : self.latest_image_entry.detections,
                 'process_elapsed' : self.latest_image_entry.process_elapsed,
-                'camera_sqm_raw_mag' : self.latest_image_entry.data.get('camera_sqm_raw_mag', 0.0),
+                'camera_sqm_raw_mag' : image_metadata.get('camera_sqm_raw_mag', 0.0),
             }
-
-            image_metadata = self.latest_image_entry.data
         else:
             data = {
                 'exposure'        : 0.0,
@@ -803,6 +798,10 @@ class BaseView(View):
 
         for x in range(100, 110):
             data['sensor_user_{0:d}'.format(x)] = image_metadata.get('sensor_user_{0:d}'.format(x), 0.0)
+
+        data['wind_speed'] = data['sensor_user_{0:d}'.format(constants.SENSOR_USER_WIND_SPEED)]
+        data['rain_rate'] = data['sensor_user_{0:d}'.format(constants.SENSOR_USER_RAIN_RATE)]
+        data['rain_24h'] = data['sensor_user_{0:d}'.format(constants.SENSOR_USER_RAIN_24H)]
 
 
         # Only populate if there is valid data
@@ -861,8 +860,11 @@ class BaseView(View):
 
 
     def get_status_text(self, data):
+        smoke_enabled = self.indi_allsky_config.get('SMOKE_ENABLE', True)
         status_lines = list()
         for line in self.indi_allsky_config.get('WEB_STATUS_TEMPLATE', 'Status: {status:s}').splitlines():
+            if not smoke_enabled and '{smoke_rating' in line:
+                continue
             # encapsulate each line in a div
             status_lines.append('<div>{0:s}</div>'.format(line))
 
@@ -889,6 +891,9 @@ class BaseView(View):
 
 
         web_extra_text_p = Path(self.indi_allsky_config['WEB_EXTRA_TEXT'])
+        if web_extra_text_p.name in ('flask.json', 'flask.json_old', 'password_key_backup.json'):
+            app.logger.error('Disallowed WEB_EXTRA_TEXT target: %s', web_extra_text_p)
+            return str()
 
         try:
             if not web_extra_text_p.exists():
@@ -920,10 +925,11 @@ class BaseView(View):
             return str()
 
 
+        from markupsafe import escape
         extra_lines = list()
         for line in extra_lines_raw:
             # encapsulate each line in a div
-            extra_lines.append('<div>{0:s}</div>'.format(line))
+            extra_lines.append('<div>{0:s}</div>'.format(escape(line)))
 
         extra_text = ''.join(extra_lines)
         #app.logger.info('Extra Text: %s', extra_text)
@@ -1011,8 +1017,26 @@ class BaseView(View):
         return mask_processor.image
 
 
-    def stopSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def _get_systemd_bus(self, bus_type=None):
+        if bus_type is not None:
+            try:
+                return bus_type()
+            except Exception:
+                pass
+
+
+        try:
+            # The user session bus should not exist with the apt install of indi-allsky
+            return dbus.SessionBus()
+        except Exception:
+            try:
+                return dbus.SystemBus()
+            except Exception:
+                raise dbus.exceptions.DBusException('D-Bus Unavailable')
+
+
+    def stopSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.StopUnit(unit, 'fail')
@@ -1020,8 +1044,8 @@ class BaseView(View):
         return r
 
 
-    def startSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def startSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.StartUnit(unit, 'fail')
@@ -1029,8 +1053,8 @@ class BaseView(View):
         return r
 
 
-    def restartSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def restartSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.RestartUnit(unit, 'fail')
@@ -1038,8 +1062,8 @@ class BaseView(View):
         return r
 
 
-    def hupSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def hupSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.ReloadUnit(unit, 'fail')
@@ -1047,8 +1071,8 @@ class BaseView(View):
         return r
 
 
-    def disableSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def disableSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.DisableUnitFiles([unit], False)
@@ -1058,8 +1082,8 @@ class BaseView(View):
         return r
 
 
-    def enableSystemdUnit(self, unit, bus_type=dbus.SessionBus):
-        bus = bus_type()
+    def enableSystemdUnit(self, unit, bus_type=None):
+        bus = self._get_systemd_bus(bus_type)
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
         r = manager.EnableUnitFiles([unit], False, True)
@@ -1069,34 +1093,47 @@ class BaseView(View):
         return r
 
 
-    def getSystemdUnitStatus(self, unit_name, bus_type=dbus.SessionBus):
+    def getSystemdUnitStatus(self, unit_name, bus_type=None):
         try:
-            bus = bus_type()
+            bus = self._get_systemd_bus(bus_type)
         except dbus.exceptions.DBusException:
-            # This happens in docker
+            # This happens in docker or when dbus is unavailable
             return 'D-Bus Unavailable', 'D-Bus Unavailable'
 
         systemd1 = bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1')
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
 
         try:
-            #service = bus.get_object('org.freedesktop.systemd1', object_path=manager.GetUnit(unit_name))
-
             unit = manager.LoadUnit(unit_name)
             service = bus.get_object('org.freedesktop.systemd1', str(unit))
         except dbus.exceptions.DBusException:
             return 'UNKNOWN', 'UNKNOWN'
 
         interface = dbus.Interface(service, dbus_interface='org.freedesktop.DBus.Properties')
-        unit_active_state = interface.Get('org.freedesktop.systemd1.Unit', 'ActiveState')
-        unit_file_state = interface.Get('org.freedesktop.systemd1.Unit', 'UnitFileState')
-
-        return str(unit_active_state), str(unit_file_state)
-
-
-    def getSystemdTimerTrigger(self, unit_name, bus_type=dbus.SessionBus):
+        unit_active_state = 'UNKNOWN'
         try:
-            bus = bus_type()
+            unit_active_state = str(interface.Get('org.freedesktop.systemd1.Unit', 'ActiveState'))
+        except dbus.exceptions.DBusException:
+            pass
+
+        unit_file_state = ''
+        try:
+            unit_file_state = str(interface.Get('org.freedesktop.systemd1.Unit', 'UnitFileState'))
+        except dbus.exceptions.DBusException:
+            pass
+
+        if not unit_file_state:
+            try:
+                unit_file_state = str(manager.GetUnitFileState(unit_name))
+            except dbus.exceptions.DBusException:
+                unit_file_state = 'disabled' if unit_active_state == 'inactive' else unit_active_state
+
+        return unit_active_state, unit_file_state
+
+
+    def getSystemdTimerTrigger(self, unit_name, bus_type=None):
+        try:
+            bus = self._get_systemd_bus(bus_type)
         except dbus.exceptions.DBusException:
             # This happens in docker
             return -1
@@ -1105,24 +1142,20 @@ class BaseView(View):
         manager = dbus.Interface(systemd1, 'org.freedesktop.systemd1.Manager')
 
         try:
-            #service = bus.get_object('org.freedesktop.systemd1', object_path=manager.GetUnit(unit_name))
-
             unit = manager.LoadUnit(unit_name)
             service = bus.get_object('org.freedesktop.systemd1', str(unit))
         except dbus.exceptions.DBusException:
             return -1
 
-
         interface = dbus.Interface(service, dbus_interface='org.freedesktop.DBus.Properties')
-        #timer_info = interface.Get('org.freedesktop.systemd1.Timer', 'TimersMonotonic')
-        #result = interface.Get('org.freedesktop.systemd1.Timer', 'Result')
-        next_usec = interface.Get('org.freedesktop.systemd1.Timer', 'NextElapseUSecMonotonic')
-
-
-        if next_usec == 18446744073709551615:
-            # already triggered
+        try:
+            next_usec = interface.Get('org.freedesktop.systemd1.Timer', 'NextElapseUSecMonotonic')
+        except dbus.exceptions.DBusException:
             return -1
 
+        if next_usec == 18446744073709551615 or next_usec == 0:
+            # already triggered or not scheduled
+            return -1
 
         uptime_s = time.time() - psutil.boot_time()
         next_trigger_s = int((next_usec / 1000000) - uptime_s)
@@ -1193,6 +1226,7 @@ class TemplateView(BaseView):
             'username_text'      : self.get_user_info(),
             'login_disabled'     : self.login_disabled,
             'docker'             : self.docker,
+            'smoke__enable'      : int(bool(self.indi_allsky_config.get('SMOKE_ENABLE', True))),
         }
 
         # Expose the tool exactly where the server-side decorator will allow

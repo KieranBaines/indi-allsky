@@ -30,9 +30,9 @@ OS_PACKAGE_UPGRADE=${BUILD_INDI_OS_PACKAGE_UPGRADE:-}
 ### config ###
 INDISERVER_SERVICE_NAME="indiserver"
 INDI_CORE_REPO="https://github.com/indilib/indi.git"
-INDI_CORE_AUTO_TAG="v2.2.4.2"
+INDI_CORE_AUTO_TAG="v2.2.5"
 INDI_3RDPARTY_REPO="https://github.com/indilib/indi-3rdparty.git"
-INDI_3RDPARTY_AUTO_TAG="v2.2.4.1"
+INDI_3RDPARTY_AUTO_TAG="v2.2.5"
 INDI_AUTO_DRIVERS="supported"
 MAKE_BUILD_TYPE="${BUILD_INDI_MAKE_BUILD_TYPE:-Debug}"
 ### end config ###
@@ -108,6 +108,37 @@ if which whiptail >/dev/null 2>&1; then
 
     ### testing
     #WHIPTAIL_BIN=""
+fi
+
+
+if [ -z "${BUILD_INDI_SETTINGS:-}" ] && [ -n "${WHIPTAIL_BIN:-}" ]; then
+    "$WHIPTAIL_BIN" \
+        --title "NEW METHOD OF INSTALLATION" \
+        --msgbox "There is now an official APT repository:\n\n  https://apt.indi-allsky.org\n\nInstallation guide:\n  https://github.com/aaronwmorris/indi-allsky/wiki/Getting-Started\n\nMigration guide:\n  https://github.com/aaronwmorris/indi-allsky/wiki/Setup-to-Deb-Migration\n\n\nIt is *NOT* a requirement to migrate to the apt repository.  You may continue using the setup.sh to manage your installation." 0 0
+else
+    cat <<EOF
+####################################################################################
+########################   NEW METHOD OF INSTALLATION   ############################
+####################################################################################
+###                                                                              ###
+###  There is now an official APT repository:                                    ###
+###                                                                              ###
+###    https://apt.indi-allsky.org                                               ###
+###                                                                              ###
+###  Installation guide:                                                         ###
+###    https://github.com/aaronwmorris/indi-allsky/wiki/Getting-Started          ###
+###  Migration guide:                                                            ###
+###    https://github.com/aaronwmorris/indi-allsky/wiki/Setup-to-Deb-Migration   ###
+###                                                                              ###
+###                                                                              ###
+###  It is *NOT* a requirement to migrate to the apt repository.  You may        ###
+###  continue using the setup.sh to manage your installation.                    ###
+###                                                                              ###
+####################################################################################
+EOF
+    echo
+    echo
+    sleep 5
 fi
 
 
@@ -331,7 +362,9 @@ if [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "raspbian" ]]; then
     fi
 
 elif [[ "$DISTRO_ID" == "ubuntu" ]]; then
-    if [[ "$DISTRO_VERSION_ID" == "24.04" ]]; then
+    if [[ "$DISTRO_VERSION_ID" == "26.04" ]]; then
+        DISTRO="ubuntu_26.04"
+    elif [[ "$DISTRO_VERSION_ID" == "24.04" ]]; then
         DISTRO="ubuntu_24.04"
     elif [[ "$DISTRO_VERSION_ID" == "22.04" ]]; then
         DISTRO="ubuntu_22.04"
@@ -376,15 +409,15 @@ if [[ "$DISTRO" == "debian_13" ]]; then
         fi
     done
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -424,11 +457,11 @@ if [[ "$DISTRO" == "debian_13" ]]; then
 
 
     if [[ "$CPU_ARCH" == "aarch64" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             libcamera-dev
 
         # this can fail on non-raspberry pi OS repos
-        sudo apt-get -y install \
+        sudo apt -y install \
             librpicam-app-dev || true
     fi
 
@@ -444,15 +477,15 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
         fi
     done
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -492,11 +525,11 @@ elif [[ "$DISTRO" == "debian_12" ]]; then
 
 
     if [[ "$CPU_ARCH" == "aarch64" ]]; then
-        sudo apt-get -y install \
+        sudo apt -y install \
             libcamera-dev
 
         # this can fail on non-raspberry pi OS repos
-        sudo apt-get -y install \
+        sudo apt -y install \
             librpicam-app-dev || true
     fi
 
@@ -513,15 +546,15 @@ elif [[ "$DISTRO" == "debian_11" ]]; then
     done
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -570,15 +603,15 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
     done
 
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -612,6 +645,65 @@ elif [[ "$DISTRO" == "debian_10" ]]; then
         libusb-1.0-0-dev \
         zlib1g-dev
 
+elif [[ "$DISTRO" == "ubuntu_26.04" ]]; then
+    BLOCKING_PACKAGES="indi-full libindi-data libindi-dev libindi-plugins"
+    for p in $BLOCKING_PACKAGES; do
+        if dpkg -s "$p" >/dev/null 2>&1; then
+            echo
+            echo
+            echo "Package $p needs to be uninstalled"
+            echo
+            exit 1
+        fi
+    done
+
+    sudo apt update
+
+
+    if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
+        sudo apt -y full-upgrade
+    fi
+
+
+    sudo apt -y install \
+        build-essential \
+        git \
+        ca-certificates \
+        cmake \
+        whiptail \
+        fxload \
+        pkgconf \
+        libudev-dev \
+        libavcodec-dev \
+        libavdevice-dev \
+        libboost-dev \
+        libboost-regex-dev \
+        libcfitsio-dev \
+        libcurl4-gnutls-dev \
+        libdc1394-dev \
+        libev-dev \
+        libfftw3-dev \
+        libftdi1-dev \
+        libftdi-dev \
+        libgmock-dev \
+        libgphoto2-dev \
+        libgps-dev \
+        libgsl-dev \
+        libjpeg-dev \
+        liblimesuite-dev \
+        libnova-dev \
+        libraw-dev \
+        librtlsdr-dev \
+        libtheora-dev \
+        libtiff-dev \
+        libusb-1.0-0-dev \
+        libnutclient-dev \
+        libzmq3-dev \
+        libahp-gt-dev \
+        libcamera-dev \
+        libboost-program-options-dev \
+        zlib1g-dev
+
 elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
     BLOCKING_PACKAGES="indi-full libindi-data libindi-dev libindi-plugins"
     for p in $BLOCKING_PACKAGES; do
@@ -624,15 +716,15 @@ elif [[ "$DISTRO" == "ubuntu_24.04" ]]; then
         fi
     done
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -683,15 +775,15 @@ elif [[ "$DISTRO" == "ubuntu_22.04" ]]; then
         fi
     done
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -739,15 +831,15 @@ elif [[ "$DISTRO" == "ubuntu_20.04" ]]; then
         fi
     done
 
-    sudo apt-get update
+    sudo apt update
 
 
     if [ "$OS_PACKAGE_UPGRADE" == "true" ]; then
-        sudo apt-get -y dist-upgrade
+        sudo apt -y full-upgrade
     fi
 
 
-    sudo apt-get -y install \
+    sudo apt -y install \
         build-essential \
         git \
         ca-certificates \
@@ -888,7 +980,8 @@ if [ "$BUILD_INDI_CORE" == "true" ]; then
             --nocancel \
             --notags \
             --radiolist "Select indilib version to build\n\nPress space to select" 0 0 0 \
-                "v2.2.4.2" "v2.2.4.2 - Recommended" "ON" \
+                "v2.2.5" "v2.2.5 - Recommended" "ON" \
+                "v2.2.4.2" "v2.2.4.2" "OFF" \
                 "v2.2.3.1" "v2.2.3.1" "OFF" \
                 "v2.2.2" "v2.2.2" "OFF" \
                 "v2.2.1.1" "v2.2.1.1" "OFF" \
@@ -923,7 +1016,8 @@ if [ "$BUILD_INDI_3RDPARTY" == "true" ]; then
             --nocancel \
             --notags \
             --radiolist "Select indilib version to build\n\nPress space to select" 0 0 0 \
-                "v2.2.4.1" "v2.2.4.1 - Recommended" "ON" \
+                "v2.2.5" "v2.2.5 - Recommended" "ON" \
+                "v2.2.4.1" "v2.2.4.1" "OFF" \
                 "v2.2.3.1" "v2.2.3.1" "OFF" \
                 "v2.2.2.1" "v2.2.2.1" "OFF" \
                 "v2.2.1.1" "v2.2.1.1" "OFF" \

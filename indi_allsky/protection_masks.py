@@ -3,8 +3,8 @@
 This module contains routines for detecting and masking bright stars. The
 star mask is produced using photutils' DAOStarFinder and returned as a
 float32 array in the range [0, 1] where 1.0 = sky (unprotected) and 0.0 =
-protected (star core). A small LRU cache and async helpers are provided to
-avoid recomputing masks for identical frames.
+protected (star core). Async helpers are provided for callers that can defer
+mask generation.
 
 Example usage::
 
@@ -18,16 +18,12 @@ Example usage::
 
 import cv2
 import numpy as np
-#import os
-import functools
 import time
+import logging
 from concurrent.futures import ThreadPoolExecutor
 
 # photutils imports; this package must be installed.
 from astropy.convolution import Gaussian2DKernel
-
-# ``protect_denoiser`` lives in :mod:`denoise`; we expose a thin wrapper
-# here to preserve the old public API without introducing a circular import.
 
 # DIAL TO TWIDDLE: Star protection expansion in pixels
 # Change this value to adjust the size of protection circles around stars
@@ -52,21 +48,24 @@ DISTANCE_TRANSFORM_KSIZE: int = 5           # Kernel size for distance transform
 __all__ = [
     "star_mask",
     "fast_star_mask",
-    "set_cache_size",
     "async_star_mask",
 ]
 
-_cache_max_entries = 8
+
+def _estimate_background_stats(data: np.ndarray) -> tuple[float, float]:
+    """Estimate the background median and std with a NumPy fallback."""
+    try:
+        from astropy.stats import sigma_clipped_stats
+        _, median, bkg_std = sigma_clipped_stats(data, sigma=SIGMA_CLIP_SIGMA)
+        return float(median), float(bkg_std)
+    except Exception:
+        logger.warning('Unable to sigma-clip star-mask background', exc_info=True)
+        return float(np.median(data)), float(np.std(data))
 
 
 def _estimate_background_std(data: np.ndarray) -> float:
     """Estimate background std using sigma clipping, with fallback to np.std."""
-    try:
-        from astropy.stats import sigma_clipped_stats
-        _, _, bkg_std = sigma_clipped_stats(data, sigma=SIGMA_CLIP_SIGMA)
-        return float(bkg_std)
-    except Exception:
-        return float(np.std(data))
+    return _estimate_background_stats(data)[1]
 
 
 def _apply_star_dilation(mask: np.ndarray, expand_radius: int | None) -> np.ndarray:
@@ -95,16 +94,41 @@ def _apply_star_dilation(mask: np.ndarray, expand_radius: int | None) -> np.ndar
         dil = (dt <= float(r)).astype(np.uint8)
         mask[dil.astype(bool)] = 0.0
     except Exception:
-        pass
+        logger.warning('Unable to expand star protection mask', exc_info=True)
 
     return mask
+
+
+def _extract_centroids(tbl):
+    """Extract x and y centroid columns from an Astropy Table, dict, or mapping.
+
+    Prefers modern photutils column names ('x_centroid', 'y_centroid') and falls
+    back to legacy column names ('xcentroid', 'ycentroid') without triggering
+    deprecated column access warnings or Table row membership comparison errors.
+    """
+    colnames = getattr(tbl, 'colnames', None)
+    if colnames is not None:
+        if 'x_centroid' in colnames:
+            return tbl['x_centroid'], tbl['y_centroid']
+        if 'xcentroid' in colnames:
+            return tbl['xcentroid'], tbl['ycentroid']
+    if isinstance(tbl, dict):
+        if 'x_centroid' in tbl:
+            return tbl['x_centroid'], tbl['y_centroid']
+        if 'xcentroid' in tbl:
+            return tbl['xcentroid'], tbl['ycentroid']
+        return tbl.get('x_centroid', []), tbl.get('y_centroid', [])
+    try:
+        return tbl['x_centroid'], tbl['y_centroid']
+    except (KeyError, IndexError, TypeError):
+        return tbl['xcentroid'], tbl['ycentroid']
 
 
 def _paint_stars_from_table(tbl, shape: tuple, fwhm: float) -> np.ndarray:
     """Paint detected stars as convolved impulses.
 
     Args:
-        tbl: Astropy table with xcentroid, ycentroid columns
+        tbl: Astropy table with xcentroid / x_centroid, ycentroid / y_centroid columns
         shape: (height, width) of output mask
         fwhm: full-width half-max of stars for stamp generation
 
@@ -115,8 +139,9 @@ def _paint_stars_from_table(tbl, shape: tuple, fwhm: float) -> np.ndarray:
     if tbl is None or len(tbl) == 0:
         return impulses
 
-    xs = np.rint(tbl['xcentroid']).astype(int)
-    ys = np.rint(tbl['ycentroid']).astype(int)
+    x_col, y_col = _extract_centroids(tbl)
+    xs = np.rint(x_col).astype(int)
+    ys = np.rint(y_col).astype(int)
     xs = np.clip(xs, 0, shape[1] - 1)
     ys = np.clip(ys, 0, shape[0] - 1)
     impulses[ys, xs] = 1.0
@@ -126,25 +151,26 @@ def _paint_stars_from_table(tbl, shape: tuple, fwhm: float) -> np.ndarray:
     return mask
 
 
-# LRU cache of star masks keyed by image bytes plus parameters
-@functools.lru_cache(maxsize=_cache_max_entries)
-def _cached_star(key: bytes, percentile: float, threshold_sigma: float, fwhm: float, expand_radius: int | None, shape):
+def _generate_star_mask(data: np.ndarray, percentile: float,
+                        threshold_sigma: float, fwhm: float,
+                        expand_radius: int | None) -> np.ndarray:
     from photutils.detection import DAOStarFinder
 
-    # key is raw bytes; shape is needed to reshape back
-    data = np.frombuffer(key, dtype=np.float32).reshape(shape)
+    shape = data.shape
     # profiling timers
     t_start = time.perf_counter()
     prof_sigma = prof_dao = prof_stamp = 0.0
 
     # Estimate background std (robust against bright sources)
     t0 = time.perf_counter()
-    bkg_std = _estimate_background_std(data)
+    bkg_median, bkg_std = _estimate_background_stats(data)
     prof_sigma = time.perf_counter() - t0
 
     # Detect stars using DAOStarFinder
     t0 = time.perf_counter()
-    daofind = DAOStarFinder(fwhm=fwhm, threshold=threshold_sigma * bkg_std)
+    percentile_threshold = max(0.0, float(np.percentile(data, percentile)) - bkg_median)
+    threshold = max(threshold_sigma * bkg_std, percentile_threshold)
+    daofind = DAOStarFinder(fwhm=fwhm, threshold=threshold)
     tbl = daofind(data)
     prof_dao = time.perf_counter() - t0
 
@@ -153,7 +179,7 @@ def _cached_star(key: bytes, percentile: float, threshold_sigma: float, fwhm: fl
     mask = _paint_stars_from_table(tbl, shape, fwhm)
     prof_stamp = time.perf_counter() - t0
 
-    # Record profiling diagnostics (cached result of this call)
+    # Record profiling diagnostics.
     t_end = time.perf_counter()
     try:
         _last_profile['sigma_time'] = prof_sigma
@@ -179,58 +205,55 @@ _executor = ThreadPoolExecutor(max_workers=2)
 # Cache Gaussian stamp kernels by FWHM to avoid rebuilding per-star
 _kernel_cache: dict[float, np.ndarray] = {}
 _last_profile: dict = {}
+logger = logging.getLogger('indi_allsky')
 
 
 def get_last_star_profile() -> dict:
-    """Return profiling info from the last `_cached_star` invocation.
+    """Return profiling data from the most recent star-mask generation.
 
-    Keys: `sigma_time`, `dao_time`, `stamp_time`, `total_time`, `n_stars`.
+    Keys: sigma_time, dao_time, stamp_time, total_time (seconds), n_stars and
+    expand_radius (pixels). Empty until a mask has been generated.
     """
     return dict(_last_profile)
 
 
-def set_cache_size(size: int):
-    """Adjust the LRU star‑mask cache capacity.
-
-    Clearing the cache when the size changes.
-    """
-    global _cache_max_entries, _cached_star
-    _cache_max_entries = size
-    _cached_star.cache_clear()
-    _cached_star = functools.lru_cache(maxsize=size)(_cached_star)
-
-
-# Async helper to compute star mask without blocking caller; returns a Future. FWHM and other parameters can be passed via kwargs. See `star_mask` for details.
 def async_star_mask(img: np.ndarray, percentile: float = DEFAULT_PERCENTILE, threshold_sigma: float = DEFAULT_THRESHOLD_SIGMA, fwhm: float = DEFAULT_FWHM, expand_radius: int = 0):
-    """Return a future computing ``star_mask(img,...)``."""
+    """Submit star_mask to the shared executor and return its future.
+
+    Unlike star_mask, expand_radius defaults to 0 (no expansion), not
+    DEFAULT_EXPAND_RADIUS.
+    """
     return _executor.submit(star_mask, img, percentile=percentile,
                             threshold_sigma=threshold_sigma, fwhm=fwhm, expand_radius=expand_radius)
 
 
 def star_mask(img: np.ndarray, percentile: float = DEFAULT_PERCENTILE, expand_radius: int | None = None, **pu_kwargs) -> np.ndarray:
-    """Return a mask marking bright stars in ``img``.
+    """Return a float32 protection mask for stars detected in a grayscale image.
 
-    Parameters
-    ----------
-    img : ndarray
-        Grayscale image (float or uint) normalized to whatever range it uses.
-    percentile : float
-        Pixels whose Laplacian value is above this percentile are marked as
-        containing stars.  The default of 99%% is a reasonable starting point
-        but can be adjusted based on image characteristics.
+    The detection threshold is the greater of a background-noise threshold
+    and the selected image-intensity percentile minus the background median.
+    The resulting mask uses 1.0 for unprotected sky and 0.0 for protected
+    star regions.
+
+    Args:
+        img: Grayscale image, in its existing numeric intensity range.
+        percentile: Image-intensity percentile used to help set the detection
+            threshold.
+        expand_radius: Number of pixels by which to expand protected star
+            regions. Defaults to DEFAULT_EXPAND_RADIUS.
+        **pu_kwargs: Optional detection settings. Supported keys are
+            threshold_sigma (background-noise multiplier) and fwhm (assumed
+            star width in pixels).
     """
 
     # if caller didn't provide a radius, use module default
     if expand_radius is None:
         expand_radius = DEFAULT_EXPAND_RADIUS
 
-    # encode image bytes plus parameters to lookup
-    key_bytes = img.astype(np.float32).tobytes()
-    shape = img.shape
+    data = img.astype(np.float32, copy=False)
     sig = pu_kwargs.get('threshold_sigma', DEFAULT_THRESHOLD_SIGMA)
     fwhm = pu_kwargs.get('fwhm', DEFAULT_FWHM)
-    # LRU cache call (include expand_radius in cache key)
-    return _cached_star(key_bytes, percentile, sig, fwhm, int(expand_radius), shape)
+    return _generate_star_mask(data, percentile, sig, fwhm, int(expand_radius))
 
 
 def _make_stamp(fwhm: float) -> np.ndarray:
@@ -322,10 +345,11 @@ def fast_star_mask(img: np.ndarray, downsample: int = 4, patch_size: int = 32,
             tbl = daofind(patch)
         except Exception:
             tbl = None
-        if tbl is None:
+        if tbl is None or len(tbl) == 0:
             continue
+        x_col, y_col = _extract_centroids(tbl)
         # stamp each detection, translating coords to image space
-        for xcent, ycent in zip(tbl['xcentroid'], tbl['ycentroid']):
+        for xcent, ycent in zip(x_col, y_col):
             gx = int(round(x0 + xcent))
             gy = int(round(y0 + ycent))
             y0s = max(gy - hh, 0)

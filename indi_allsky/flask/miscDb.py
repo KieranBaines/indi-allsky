@@ -37,9 +37,20 @@ from sqlalchemy import or_
 from sqlalchemy.orm.exc import NoResultFound
 
 from .. import constants
+from ..dark_library import stored_dark_exposure
+from ..temperature import database_temperature
 #from ..exceptions import BadImage
 
 logger = logging.getLogger('indi_allsky')
+
+
+def image_capture_offset(data, fallback=None):
+    """Return the original camera offset in seconds when it is known."""
+    for value in ((data or {}).get('utc_offset'), fallback):
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and -86400 < value < 86400 and int(value) == value):
+            return int(value)
+    return None
 
 
 class miscDb(object):
@@ -54,12 +65,8 @@ class miscDb(object):
 
 
 
-    def addCamera(self, metadata):
-        now = datetime.now()
-
-
-        camera = None
-
+    def findCamera(self, metadata):
+        """Return the local record of a connected camera without changing it"""
         if metadata['serialNumber']:
             # match serial number first
             try:
@@ -68,51 +75,56 @@ class miscDb(object):
                     .filter(IndiAllSkyDbCameraTable.serialNumber == metadata['serialNumber'])\
                     .one()
 
-
                 logger.info('Matched camera serial number: %s', metadata['serialNumber'])
 
-                camera.connectDate = now
-
-                if not camera.uuid:
-                    camera.uuid = str(uuid.uuid4())
+                return camera
             except NoResultFound:
                 pass
 
 
-        if isinstance(camera, type(None)):
-            # if no serial matched, match camera name
-            try:
-                # not catching MultipleResultsFound
-                camera = IndiAllSkyDbCameraTable.query\
-                    .filter(
-                        or_(
-                            IndiAllSkyDbCameraTable.name == metadata['name'],
-                            IndiAllSkyDbCameraTable.name_alt1 == metadata['name'],
-                            IndiAllSkyDbCameraTable.name_alt2 == metadata['name'],
-                        )
-                    )\
-                    .one()
+        # if no serial matched, match camera name
+        try:
+            # not catching MultipleResultsFound
+            camera = IndiAllSkyDbCameraTable.query\
+                .filter(
+                    or_(
+                        IndiAllSkyDbCameraTable.name == metadata['name'],
+                        IndiAllSkyDbCameraTable.name_alt1 == metadata['name'],
+                        IndiAllSkyDbCameraTable.name_alt2 == metadata['name'],
+                    )
+                )\
+                .one()
+
+            logger.info('Matched camera name: %s', metadata['name'])
+
+            return camera
+        except NoResultFound:
+            return None
 
 
-                logger.info('Matched camera name: %s', metadata['name'])
+    def addCamera(self, metadata):
+        now = datetime.now()
 
-                camera.connectDate = now
 
-                if not camera.uuid:
-                    camera.uuid = str(uuid.uuid4())
+        camera = self.findCamera(metadata)
 
-            except NoResultFound:
-                logger.info('Creating new camera entry: %s', metadata['name'])
+        if camera:
+            camera.connectDate = now
 
-                camera = IndiAllSkyDbCameraTable(
-                    name=metadata['name'],
-                    connectDate=now,
-                    local=True,
-                    uuid=str(uuid.uuid4()),
-                )
+            if not camera.uuid:
+                camera.uuid = str(uuid.uuid4())
+        else:
+            logger.info('Creating new camera entry: %s', metadata['name'])
 
-                db.session.add(camera)
-                db.session.commit()
+            camera = IndiAllSkyDbCameraTable(
+                name=metadata['name'],
+                connectDate=now,
+                local=True,
+                uuid=str(uuid.uuid4()),
+            )
+
+            db.session.add(camera)
+            db.session.commit()
 
 
         keys_exclude = [
@@ -149,6 +161,20 @@ class miscDb(object):
 
         # update entries
         for k, v in metadata.get('data', {}).items():
+            if k == 'camera_capabilities':
+                # Live reconnects replace the capability snapshot. Preserve
+                # what was learned from actual FITS output until the same
+                # source ROI or file format is observed again.
+                existing_capabilities = dict(camera_data.get(k) or {})
+                existing_frame = dict(existing_capabilities.get('frame') or {})
+                learned = {
+                    name: existing_frame[name]
+                    for name in ('binning_dimensions', 'file_formats')
+                    if existing_frame.get(name)
+                }
+                if learned:
+                    v = dict(v or {})
+                    v['frame'] = dict(v.get('frame') or {}, **learned)
             camera_data[k] = v
 
         camera.data = camera_data
@@ -248,7 +274,7 @@ class miscDb(object):
         return camera
 
 
-    def addImage(self, filename, camera_id, metadata):
+    def addImage(self, filename, camera_id, metadata, *, existing=None):
 
         ### expected metadata
         #{
@@ -302,6 +328,11 @@ class miscDb(object):
         night_val = bool(metadata['night'])  # integer to boolean
         adu_roi_val = bool(metadata['adu_roi'])
 
+        image_data = dict(metadata.get('data') or {})
+        offset = image_capture_offset(image_data, metadata.get('utc_offset'))
+        if offset is not None:
+            image_data['utc_offset'] = offset
+
         image = IndiAllSkyDbImageTable(
             camera_id=camera_id,
             filename=str(filename_p),
@@ -337,10 +368,15 @@ class miscDb(object):
             remote_url=metadata.get('remote_url'),
             s3_key=metadata.get('s3_key'),
             thumbnail_uuid=metadata.get('thumbnail_uuid'),
-            data=metadata.get('data', {}),
+            data=image_data,
         )
 
-        db.session.add(image)
+        if existing is None:
+            db.session.add(image)
+        else:
+            # A sync PUT updates this capture without changing its frame ID.
+            image.id = existing.id
+            image = db.session.merge(image)
         db.session.commit()
 
         try:
@@ -360,7 +396,7 @@ class miscDb(object):
                 'sqm': image.sqm,
                 'stars': image.stars,
             })
-            sensor_payload = get_latest_sensors_payload()
+            sensor_payload = get_latest_sensors_payload(self.config)
             event_manager.broadcast('sensor_update', sensor_payload)
         except Exception as ev_err:
             logger.error('Error broadcasting exposure events: %s', ev_err)
@@ -368,7 +404,14 @@ class miscDb(object):
         return image
 
 
-    def addDarkFrame(self, filename, camera_id, metadata):
+    def addDarkFrame(
+            self,
+            filename,
+            camera_id,
+            metadata,
+            commit=True,
+            preserve_zero_temperature=False,
+    ):
 
         ### expected metadata
         #{
@@ -400,15 +443,15 @@ class miscDb(object):
             createDate = metadata['createDate']
 
 
-        exposure_int = int(metadata['exposure'])
+        exposure_int = stored_dark_exposure(metadata['exposure'])
 
 
-        # If temp is 0, write null
-        if metadata['temp']:
-            temp_val = float(metadata['temp'])
-        else:
+        temp_val = database_temperature(
+            metadata['temp'],
+            preserve_zero=preserve_zero_temperature,
+        )
+        if temp_val is None:
             logger.warning('Temperature is not defined')
-            temp_val = None
 
 
         dark = IndiAllSkyDbDarkFrameTable(
@@ -425,16 +468,25 @@ class miscDb(object):
             height=metadata['height'],
             width=metadata['width'],
             thumbnail_uuid=metadata.get('thumbnail_uuid'),
+            active=bool(metadata.get('active', True)),
             data=metadata.get('data', {}),
         )
 
         db.session.add(dark)
-        db.session.commit()
+        if commit:
+            db.session.commit()
 
         return dark
 
 
-    def addBadPixelMap(self, filename, camera_id, metadata):
+    def addBadPixelMap(
+            self,
+            filename,
+            camera_id,
+            metadata,
+            commit=True,
+            preserve_zero_temperature=False,
+    ):
 
         ### expected metadata
         #{
@@ -466,15 +518,15 @@ class miscDb(object):
             createDate = metadata['createDate']
 
 
-        exposure_int = int(metadata['exposure'])
+        exposure_int = stored_dark_exposure(metadata['exposure'])
 
 
-        # If temp is 0, write null
-        if metadata['temp']:
-            temp_val = float(metadata['temp'])
-        else:
+        temp_val = database_temperature(
+            metadata['temp'],
+            preserve_zero=preserve_zero_temperature,
+        )
+        if temp_val is None:
             logger.warning('Temperature is not defined')
-            temp_val = None
 
 
         bpm = IndiAllSkyDbBadPixelMapTable(
@@ -491,11 +543,13 @@ class miscDb(object):
             height=metadata['height'],
             width=metadata['width'],
             thumbnail_uuid=metadata.get('thumbnail_uuid'),
+            active=bool(metadata.get('active', True)),
             data=metadata.get('data', {}),
         )
 
         db.session.add(bpm)
-        db.session.commit()
+        if commit:
+            db.session.commit()
 
         return bpm
 
@@ -702,7 +756,7 @@ class miscDb(object):
         return panorama_video
 
 
-    def addKeogram(self, filename, camera_id, metadata):
+    def addKeogram(self, filename, camera_id, metadata, broadcast=True):
 
         ### expected metadata
         #{
@@ -755,24 +809,18 @@ class miscDb(object):
         db.session.add(keogram)
         db.session.commit()
 
-        try:
-            from ..events import event_manager
-            event_manager.broadcast('keogram_complete', {
-                'id': keogram.id,
-                'filename': str(keogram.filename),
-                'camera_id': camera_id,
-                'createDate': str(keogram.createDate),
-                'dayDate': str(keogram.dayDate),
-                'night': keogram.night,
-                'frames': keogram.frames,
-            })
-        except Exception as ev_err:
-            logger.error('Error broadcasting keogram_complete event: %s', ev_err)
+        if not broadcast:
+            # The caller creates the row before the file exists and
+            # broadcasts keogram_complete itself once the file is written
+            return keogram
+
+        from ..events import broadcast_media_complete
+        broadcast_media_complete('keogram_complete', keogram)
 
         return keogram
 
 
-    def addStarTrail(self, filename, camera_id, metadata):
+    def addStarTrail(self, filename, camera_id, metadata, broadcast=True):
 
         ### expected metadata
         #{
@@ -826,19 +874,13 @@ class miscDb(object):
         db.session.add(startrail)
         db.session.commit()
 
-        try:
-            from ..events import event_manager
-            event_manager.broadcast('startrail_complete', {
-                'id': startrail.id,
-                'filename': str(startrail.filename),
-                'camera_id': camera_id,
-                'createDate': str(startrail.createDate),
-                'dayDate': str(startrail.dayDate),
-                'night': startrail.night,
-                'frames': startrail.frames,
-            })
-        except Exception as ev_err:
-            logger.error('Error broadcasting startrail_complete event: %s', ev_err)
+        if not broadcast:
+            # The caller creates the row before the file exists and
+            # broadcasts startrail_complete itself once the file is written
+            return startrail
+
+        from ..events import broadcast_media_complete
+        broadcast_media_complete('startrail_complete', startrail)
 
         return startrail
 
